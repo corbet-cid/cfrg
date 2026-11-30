@@ -86,6 +86,9 @@ pub enum Action {
         args: Vec<String>,
         env: BTreeMap<String, String>,
     },
+    /// Commands that run at the same time (the settings sweep runs one per service, each with its own state file, so
+    /// the slow GitHub spacing does not hold GitLab and Bitbucket back); the step fails when any of them fails.
+    Parallel(Vec<Action>),
 }
 
 #[derive(Debug, Clone)]
@@ -121,7 +124,13 @@ fn absorb(into: &mut BTreeMap<String, u64>, line: &str) {
     };
     for (key, number) in value.as_object().into_iter().flatten() {
         if let Some(n) = number.as_u64() {
-            *into.entry(key.clone()).or_default() += n;
+            let slot = into.entry(key.clone()).or_default();
+            // `*_max` counts (an age) keep the largest value; every other count is summed.
+            if key.ends_with("_max") {
+                *slot = (*slot).max(n);
+            } else {
+                *slot += n;
+            }
         }
     }
 }
@@ -139,9 +148,19 @@ pub fn summary(results: &[StepResult]) -> serde_json::Value {
             "archived",
             "empty",
             "old_keys_left",
+            "stopped_by_service",
+            "pending_corrections",
         ] {
             row.insert(key.into(), json!(r.counts.get(key).copied().unwrap_or(0)));
         }
+        row.insert(
+            "oldest_pending_hours".into(),
+            json!(r
+                .counts
+                .get("oldest_pending_hours_max")
+                .copied()
+                .unwrap_or(0)),
+        );
         steps.insert(r.name.into(), row.into());
     }
     json!({"summary": steps})
@@ -157,11 +176,67 @@ pub fn run_steps(steps: &[Step]) -> Vec<&'static str> {
         .collect()
 }
 
+/// Spawns the commands together, passes their standard error on line by line (summing the digest lines into `counts`)
+/// and waits for all of them. True when every one succeeded.
+fn run_together(name: &str, commands: &[&Action], counts: &mut BTreeMap<String, u64>) -> bool {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+    let (sender, receiver) = std::sync::mpsc::channel::<String>();
+    let mut children = Vec::new();
+    let mut ok = true;
+    for action in commands {
+        let Action::Command { program, args, env } = action else {
+            continue;
+        };
+        match Command::new(program)
+            .args(args)
+            .envs(env)
+            .stderr(Stdio::piped())
+            .spawn()
+        {
+            Ok(mut child) => {
+                if let Some(stderr) = child.stderr.take() {
+                    let sender = sender.clone();
+                    std::thread::spawn(move || {
+                        for line in BufReader::new(stderr).lines().map_while(|l| l.ok()) {
+                            if sender.send(line).is_err() {
+                                break;
+                            }
+                        }
+                    });
+                }
+                children.push(child);
+            }
+            Err(error) => {
+                eprintln!("daily: step {name} could not start: {error}");
+                ok = false;
+            }
+        }
+    }
+    drop(sender);
+    for line in receiver {
+        eprintln!("{line}");
+        absorb(counts, &line);
+    }
+    for mut child in children {
+        match child.wait() {
+            Ok(status) if status.success() => {}
+            Ok(status) => {
+                eprintln!("daily: step {name} exited with {status}");
+                ok = false;
+            }
+            Err(error) => {
+                eprintln!("daily: step {name} could not be waited for: {error}");
+                ok = false;
+            }
+        }
+    }
+    ok
+}
+
 /// Runs every step on its own and returns what each ended in, with the counts its command printed on standard error
 /// (the lines are passed on unchanged). A Noop is ok with no counts.
 pub fn run_collect(steps: &[Step]) -> Vec<StepResult> {
-    use std::io::{BufRead, BufReader};
-    use std::process::Stdio;
     let mut results = Vec::new();
     for step in steps {
         let mut counts = BTreeMap::new();
@@ -173,44 +248,16 @@ pub fn run_collect(steps: &[Step]) -> Vec<StepResult> {
                 );
                 true
             }
-            Action::Command { program, args, env } => {
+            action @ (Action::Command { .. } | Action::Parallel(_)) => {
                 println!("{}", json!({"step": step.name, "outcome": "start"}));
-                match Command::new(program)
-                    .args(args)
-                    .envs(env)
-                    .stderr(Stdio::piped())
-                    .spawn()
-                {
-                    Ok(mut child) => {
-                        if let Some(stderr) = child.stderr.take() {
-                            for line in BufReader::new(stderr).lines().map_while(|l| l.ok()) {
-                                eprintln!("{line}");
-                                absorb(&mut counts, &line);
-                            }
-                        }
-                        match child.wait() {
-                            Ok(status) if status.success() => true,
-                            Ok(status) => {
-                                eprintln!("daily: step {} exited with {status}", step.name);
-                                false
-                            }
-                            Err(error) => {
-                                eprintln!(
-                                    "daily: step {} could not be waited for: {error}",
-                                    step.name
-                                );
-                                false
-                            }
-                        }
-                    }
-                    Err(error) => {
-                        eprintln!("daily: step {} could not start: {error}", step.name);
-                        false
-                    }
-                }
+                let commands: Vec<&Action> = match action {
+                    Action::Parallel(list) => list.iter().collect(),
+                    one => vec![one],
+                };
+                run_together(step.name, &commands, &mut counts)
             }
         };
-        if matches!(step.action, Action::Command { .. }) {
+        if matches!(step.action, Action::Command { .. } | Action::Parallel(_)) {
             println!(
                 "{}",
                 json!({"step": step.name, "outcome": if outcome { "ok" } else { "failed" }})
@@ -307,7 +354,7 @@ pub fn plan(options: &Options, exe: &Path) -> Vec<Step> {
             options.gate_dir.join("paused").display()
         ))
     };
-    let gated = |operation: &str, extra: Vec<String>| -> Action {
+    let gated = |operation: &str, state_file: &str, extra: Vec<String>| -> Action {
         if missing_native {
             return Action::Noop(
                 "refused: forgejo-token is not in the credentials directory".into(),
@@ -322,7 +369,7 @@ pub fn plan(options: &Options, exe: &Path) -> Vec<Step> {
         args.push(options.placement.display().to_string());
         args.extend([
             "--state".into(),
-            options.state.join("native.json").display().to_string(),
+            options.state.join(state_file).display().to_string(),
             "--operation".into(),
             operation.into(),
         ]);
@@ -344,14 +391,24 @@ pub fn plan(options: &Options, exe: &Path) -> Vec<Step> {
             env,
         }
     };
-    let mut settings_args = vec!["--max-writes".into(), options.max_writes.to_string()];
+    let mut settings_args: Vec<String> = Vec::new();
     if options.gate_catalog.is_file() {
         settings_args.extend([
             "--github-gate-catalog".into(),
             options.gate_catalog.display().to_string(),
         ]);
     }
-    let settings = gated("settings", settings_args);
+    // One settings sweep per service, at the same time: each has its own spacing, request budget, state and lag files.
+    let mut sweeps = Vec::new();
+    for service in ["github", "gitlab", "bitbucket"] {
+        let mut args = settings_args.clone();
+        args.extend(["--provider".into(), service.into()]);
+        sweeps.push(gated("settings", &format!("settings-{service}.json"), args));
+    }
+    let settings = match sweeps.iter().find(|a| matches!(a, Action::Noop(_))) {
+        Some(noop) => noop.clone(),
+        None => Action::Parallel(sweeps),
+    };
     // The id of the wiki deploy key on GitLab is found at run time by the key's fingerprint (the mounted public half); DAILY_WIKI_KEY_ID only overrides it.
     let wiki = match (credential(dir, "wiki_deploy_key"), credential(dir, "wiki_known_hosts")) {
         (Some(_), Some(_)) => {
@@ -366,7 +423,7 @@ pub fn plan(options: &Options, exe: &Path) -> Vec<Step> {
             if let Some(id) = options.wiki_key_id {
                 extra.extend(["--wiki-key-id".into(), id.to_string()]);
             }
-            gated("wiki", extra)
+            gated("wiki", "native.json", extra)
         }
         _ => Action::Noop("refused: the wiki credentials (wiki_deploy_key, wiki_known_hosts) are not both in the credentials directory".into()),
     };
@@ -577,7 +634,7 @@ mod tests {
         let s = summary(&results);
         assert_eq!(
             s["summary"]["native"],
-            json!({"outcome":"failed","errors":3,"declared":23,"waiting_for_gate":0,"archived":1,"empty":5,"old_keys_left":0})
+            json!({"outcome":"failed","errors":3,"declared":23,"waiting_for_gate":0,"archived":1,"empty":5,"old_keys_left":0,"stopped_by_service":0,"pending_corrections":0,"oldest_pending_hours":0})
         );
         assert_eq!(s["summary"]["sweep"]["outcome"], "ok");
         assert_eq!(s["summary"]["copy"]["errors"], 0);
@@ -780,12 +837,17 @@ mod tests {
         o.gate_dir = gate.path().to_owned();
         o.gate_catalog = catalog.clone();
         let steps = plan(&o, Path::new("/bin/cfrg"));
-        let Action::Command { args, .. } = &steps[1].action else {
+        let Action::Parallel(sweeps) = &steps[1].action else {
             panic!("settings must run")
         };
-        assert!(args
-            .windows(2)
-            .any(|w| w[0] == "--github-gate-catalog" && w[1] == catalog.display().to_string()));
+        for sweep in sweeps {
+            let Action::Command { args, .. } = sweep else {
+                panic!("a sweep is a command")
+            };
+            assert!(args
+                .windows(2)
+                .any(|w| w[0] == "--github-gate-catalog" && w[1] == catalog.display().to_string()));
+        }
     }
 
     #[test]
@@ -808,14 +870,31 @@ mod tests {
                 "copy"
             ]
         );
-        let Action::Command { args, .. } = &steps[1].action else {
+        let Action::Parallel(sweeps) = &steps[1].action else {
             panic!("settings must run")
         };
+        // One sweep per service, each with its own state file; no global write cap (each service paces itself).
+        assert_eq!(sweeps.len(), 3);
+        let Action::Command { args, .. } = &sweeps[0] else {
+            panic!("a sweep is a command")
+        };
+        let providers: Vec<_> = sweeps
+            .iter()
+            .map(|a| match a {
+                Action::Command { args, .. } => {
+                    let i = args.iter().position(|x| x == "--provider").unwrap();
+                    args[i + 1].clone()
+                }
+                _ => unreachable!(),
+            })
+            .collect();
+        assert_eq!(providers, ["github", "gitlab", "bitbucket"]);
+        assert!(args.iter().any(|a| a.ends_with("settings-github.json")));
         assert!(
             args.windows(2).any(|w| w == ["--operation", "settings"])
                 && args.contains(&"--apply".to_string())
         );
-        assert!(args.windows(2).any(|w| w == ["--max-writes", "20"]));
+        assert!(!args.contains(&"--max-writes".to_string()));
         // The catalogue is passed only when the file is there; the test world has none.
         assert!(!args.contains(&"--github-gate-catalog".to_string()));
         assert!(
@@ -837,10 +916,16 @@ mod tests {
         o.dry = true;
         let steps = plan(&o, Path::new("/bin/cfrg"));
         for i in [1, 2] {
-            let Action::Command { args, .. } = &steps[i].action else {
-                panic!()
+            let commands: Vec<&Action> = match &steps[i].action {
+                Action::Parallel(list) => list.iter().collect(),
+                one => vec![one],
             };
-            assert!(!args.contains(&"--apply".to_string()));
+            for command in commands {
+                let Action::Command { args, .. } = command else {
+                    panic!()
+                };
+                assert!(!args.contains(&"--apply".to_string()));
+            }
         }
     }
 
@@ -852,7 +937,7 @@ mod tests {
         let mut o = options(dir.path(), false);
         o.gate_dir = gate.path().to_owned();
         let steps = plan(&o, Path::new("/bin/cfrg"));
-        assert!(matches!(steps[1].action, Action::Command { .. }));
+        assert!(matches!(steps[1].action, Action::Parallel(_)));
         let Action::Noop(why) = &steps[2].action else {
             panic!("wiki without credentials must refuse")
         };

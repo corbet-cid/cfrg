@@ -6,9 +6,9 @@
 //! placement pins another. A copy that does not exist is reported, never created here.
 //! GitHub writes honour the write gate's kill switch and per-organisation pause (an apply
 //! that reaches GitHub refuses to start without both), and one run writes to at most
-//! `--max-writes` copies, so a sweep never becomes a burst. A contributed project (the
+//! `--max-writes` copies when given, and by each service's own request spacing and budget (`pace.rs`). A contributed project (the
 //! placement's `contributed`, R10/R11) is neither read nor written, on the source or a copy.
-use super::Options;
+use super::{pace, Options};
 use cfrg::{
     contributed::Contributed,
     native::{
@@ -90,6 +90,7 @@ fn digest(rows: &[Value]) -> Value {
         "declared": in_state(&["held-by-declaration"]),
         "waiting_for_gate": in_state(&["waiting-for-gate", "gate-paused", "gate-kill-switch"]),
         "write_budget_spent": in_state(&["write-budget-spent"]),
+        "stopped_by_service": in_state(&["stopped-by-service"]),
     })
 }
 
@@ -164,10 +165,18 @@ pub fn run(options: &Options) -> Result<()> {
     let mut incomplete = false;
     let mut bitbucket_logged = false;
 
-    let primaries = cfgj::native::list_primaries(&mut io, &placement.source)?;
+    // Per-service request gates (spacing and budget) and the lag book: when each pending correction was first seen.
+    let mut gates: BTreeMap<&'static str, pace::Gate> = BTreeMap::new();
+    let mut clock = pace::SystemClock;
+    let lag_file = options.state.with_extension("lag.json");
+    let mut lag = pace::Lag::load(&lag_file);
+    let started = pace::Clock::now(&clock);
+    let mut primaries = cfgj::native::list_primaries(&mut io, &placement.source)?;
+    // The oldest pending correction first, so that nothing starves behind newer ones (stable: the rest keeps the id order).
+    primaries.sort_by_key(|p| lag.first_seen_of(&p.path).unwrap_or(u64::MAX));
     let mut stopped: BTreeMap<&'static str, String> = BTreeMap::new();
     let mut written = 0usize;
-    let budget = options.max_writes.unwrap_or(20);
+    let budget = options.max_writes.unwrap_or(usize::MAX);
 
     for primary in &primaries {
         if options
@@ -258,8 +267,7 @@ pub fn run(options: &Options) -> Result<()> {
             }
             let count = counts.entry((name.into(), org.clone())).or_default();
             if let Some(why) = stopped.get(name) {
-                rows.push(json!({"source":primary.path, "provider":name, "destination":path, "state":"provider-stopped", "reason":why}));
-                incomplete = true;
+                rows.push(json!({"source":primary.path, "provider":name, "destination":path, "state":"stopped-by-service", "reason":why}));
                 continue;
             }
             let target = Target {
@@ -411,20 +419,34 @@ pub fn run(options: &Options) -> Result<()> {
                     count.not_owned += 1;
                     return Ok(row(&primary.path, name, &path, "not-owned", &plan, None));
                 }
-                if let Some(why) =
-                    refused(options, provider, &org, hold.as_deref(), written, budget)
-                {
+                let gate = gates.entry(name).or_insert_with(|| {
+                    pace::Gate::for_service(name, options.min_interval_secs, options.max_requests)
+                });
+                if let Some(why) = refused(
+                    options,
+                    provider,
+                    &org,
+                    hold.as_deref(),
+                    written,
+                    budget,
+                    gate.spent(),
+                ) {
                     return Ok(row(&primary.path, name, &path, why, &plan, None));
                 }
+                let mut paced = pace::Paced {
+                    inner: &mut io,
+                    gate,
+                    clock: &mut clock,
+                };
                 let applied = match provider {
                     Provider::Github => {
-                        cghb::settings::apply(&mut io, &target, &primary.settings, &plan.changes)
+                        cghb::settings::apply(&mut paced, &target, &primary.settings, &plan.changes)
                     }
                     Provider::Gitlab => {
-                        cglb::settings::apply(&mut io, &target, &primary.settings, &plan.changes)
+                        cglb::settings::apply(&mut paced, &target, &primary.settings, &plan.changes)
                     }
                     Provider::Bitbucket => {
-                        cbkt::settings::apply(&mut io, &target, &primary.settings, &plan.changes)
+                        cbkt::settings::apply(&mut paced, &target, &primary.settings, &plan.changes)
                     }
                 };
                 written += 1;
@@ -438,6 +460,17 @@ pub fn run(options: &Options) -> Result<()> {
                         drift["refused"] =
                             json!("HTTP 403: the credential may not change these settings");
                         return Ok(drift);
+                    }
+                    // The service's request budget ran out in the middle of this copy: the rest waits for the next run.
+                    Err(error) if error.to_string().contains(pace::BUDGET_MARK) => {
+                        return Ok(row(
+                            &primary.path,
+                            name,
+                            &path,
+                            "write-budget-spent",
+                            &plan,
+                            None,
+                        ));
                     }
                     Err(error) => return Err(error),
                 };
@@ -456,6 +489,19 @@ pub fn run(options: &Options) -> Result<()> {
                     let state = value["state"].as_str().unwrap_or_default();
                     incomplete |= is_finding(state)
                         || value["held"].as_array().is_some_and(|h| !h.is_empty());
+                    // The lag book: a copy with corrections not yet written is pending, a converged or written one is forgotten.
+                    let key = format!(
+                        "{}:{}",
+                        value["provider"].as_str().unwrap_or_default(),
+                        value["source"].as_str().unwrap_or_default()
+                    );
+                    match state {
+                        "planned" | "write-budget-spent" | "gate-paused" | "gate-kill-switch" => {
+                            lag.observe(&key, true, started)
+                        }
+                        "converged" | "applied" => lag.observe(&key, false, started),
+                        _ => {}
+                    }
                     rows.push(value);
                 }
                 Err(error) => {
@@ -466,10 +512,9 @@ pub fn run(options: &Options) -> Result<()> {
                         rows.push(json!({"source":primary.path, "provider":name, "destination":path, "state":"pending", "reason":"copy-not-created-yet"}));
                         continue;
                     }
-                    counts.entry((name.into(), org)).or_default().errors += 1;
-                    incomplete = true;
-                    // A refusal by the forge (auth, rate, plan, server) stops that forge for
-                    // the rest of the run: no retry, the window is recorded in the state.
+                    // A refusal by the forge (auth, rate limit with or without `retry-after`, plan, server) stops that forge for
+                    // the rest of the run: no retry, the window is recorded in the state. It is "stopped by the service", not a
+                    // failure of this copy: the lag report turns it red once a correction is more than a day old.
                     // (`expect` failures, like a 422 on one repository, name the status too but
                     // are no refusal: only the transport's "stopped without retry" is.)
                     if !on_primary
@@ -477,7 +522,11 @@ pub fn run(options: &Options) -> Result<()> {
                             || message.contains("hold for"))
                     {
                         stopped.insert(name, message.clone());
+                        rows.push(json!({"source":primary.path, "provider":name, "destination":path, "state":"stopped-by-service", "reason":message}));
+                        continue;
                     }
+                    counts.entry((name.into(), org)).or_default().errors += 1;
+                    incomplete = true;
                     let side = if on_primary { "primary" } else { "copy" };
                     rows.push(json!({"source":primary.path, "provider":name, "destination":path, "state":"error", "on":side, "error":message}));
                 }
@@ -517,12 +566,26 @@ pub fn run(options: &Options) -> Result<()> {
         .collect();
     // What is left, in one object: only `errors` and `absent` are findings. A declared hold, a copy the GitHub gate has not
     // created yet or has paused, are waiting states that exit 0.
-    let digest = digest(&rows);
+    let (pending, oldest) = lag.report(pace::Clock::now(&clock));
+    if write {
+        lag.save(&lag_file);
+    }
+    // A pending correction older than a day is a finding: copies must never lag more than that.
+    if oldest > pace::MAX_LAG_SECS {
+        incomplete = true;
+    }
+    let mut digest = digest(&rows);
+    digest["pending"] = json!(pending);
+    digest["oldest_pending_hours"] = json!(oldest / 3600);
+    digest["requests"] = json!(gates.values().map(pace::Gate::used).sum::<u64>());
     eprintln!("cfrg settings: {digest}");
     crate::daily::emit_digest(&json!({
         "errors": digest["errors"].as_u64().unwrap_or(0) + digest["absent"].as_u64().unwrap_or(0),
         "declared": digest["declared"],
         "waiting_for_gate": digest["waiting_for_gate"],
+        "stopped_by_service": digest["stopped_by_service"],
+        "pending_corrections": pending,
+        "oldest_pending_hours_max": oldest / 3600,
     }));
     println!(
         "{}",
@@ -601,6 +664,7 @@ fn refused(
     hold: Option<&str>,
     written: usize,
     budget: usize,
+    service_spent: bool,
 ) -> Option<&'static str> {
     if hold.is_some() {
         return Some("held-by-declaration");
@@ -621,7 +685,7 @@ fn refused(
             return Some("gate-paused");
         }
     }
-    (written >= budget).then_some("write-budget-spent")
+    (written >= budget || service_spent).then_some("write-budget-spent")
 }
 
 #[cfg(test)]
@@ -646,6 +710,8 @@ mod tests {
             operation: super::super::Operation::Settings,
             apply: true,
             max_writes: None,
+            min_interval_secs: None,
+            max_requests: None,
             github_kill_switch: None,
             github_paused_dir: None,
             github_gate_catalog: None,
@@ -699,7 +765,7 @@ mod tests {
         .collect();
         assert_eq!(
             digest(&rows),
-            json!({"errors":1,"absent":2,"declared":1,"waiting_for_gate":2,"write_budget_spent":1})
+            json!({"errors":1,"absent":2,"declared":1,"waiting_for_gate":2,"write_budget_spent":1,"stopped_by_service":0})
         );
     }
 

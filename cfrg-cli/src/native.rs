@@ -2,6 +2,7 @@ mod copy;
 mod creds;
 mod derive;
 mod members;
+mod pace;
 mod protection;
 mod settings;
 mod wiki;
@@ -47,9 +48,16 @@ pub struct Options {
     operation: Operation,
     #[arg(long)]
     apply: bool,
-    /// `settings` only: write to at most this many copies in one run (default 20).
+    /// `settings` only: write to at most this many copies in one run (default: no cap; the request budget of each service paces the run).
     #[arg(long)]
     max_writes: Option<usize>,
+    /// `settings` only (PROPOSAL of name and defaults): seconds between two writing requests of one service
+    /// (default 30 for GitHub, 3 for GitLab and Bitbucket).
+    #[arg(long)]
+    min_interval_secs: Option<u64>,
+    /// `settings` only (PROPOSAL): writing requests per service and run (default 240 for GitHub, none for the others).
+    #[arg(long)]
+    max_requests: Option<u64>,
     /// `settings` only: the write gate's kill switch; while it exists no GitHub copy is written.
     #[arg(long)]
     github_kill_switch: Option<PathBuf>,
@@ -182,6 +190,8 @@ pub fn verify(placement: &Path, state: &Path, repository: Option<&str>) -> Resul
         operation: Operation::Status,
         apply: false,
         max_writes: None,
+        min_interval_secs: None,
+        max_requests: None,
         github_kill_switch: None,
         github_paused_dir: None,
         github_gate_catalog: None,
@@ -212,6 +222,8 @@ pub fn rename(placement: &Path, state: &Path, repository: Option<&str>) -> Resul
         operation: Operation::Rename,
         apply: true,
         max_writes: None,
+        min_interval_secs: None,
+        max_requests: None,
         github_kill_switch: None,
         github_paused_dir: None,
         github_gate_catalog: None,
@@ -2000,6 +2012,8 @@ mod tests {
             operation: Operation::Reconcile,
             apply: true,
             max_writes: None,
+            min_interval_secs: None,
+            max_requests: None,
             github_kill_switch: kill,
             github_paused_dir: paused,
             github_gate_catalog: catalog,
