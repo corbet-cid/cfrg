@@ -94,10 +94,76 @@ pub struct Step {
     pub action: Action,
 }
 
+/// The prefix of the one stderr line a step's command prints with its counts (a JSON object of numbers): `daily` collects them
+/// so that the end of the log says in one line what is left.
+const DIGEST: &str = "cfrg-digest ";
+
+/// Print this step's counts for `daily` (`errors`, `declared`, `waiting_for_gate`, `archived`, `empty`; absent keys count 0).
+pub fn emit_digest(counts: &serde_json::Value) {
+    eprintln!("{DIGEST}{counts}");
+}
+
+/// What one step ended in, and the counts its command reported.
+#[derive(Debug, Clone)]
+pub struct StepResult {
+    pub name: &'static str,
+    pub ok: bool,
+    pub counts: BTreeMap<String, u64>,
+}
+
+/// Adds the numbers of one digest line to `into`.
+fn absorb(into: &mut BTreeMap<String, u64>, line: &str) {
+    let Some(value) = line
+        .strip_prefix(DIGEST)
+        .and_then(|rest| serde_json::from_str::<serde_json::Value>(rest).ok())
+    else {
+        return;
+    };
+    for (key, number) in value.as_object().into_iter().flatten() {
+        if let Some(n) = number.as_u64() {
+            *into.entry(key.clone()).or_default() += n;
+        }
+    }
+}
+
+/// The end-of-run summary: per step ok or failed, and the totals of the five counts (a step that reported none shows zeros).
+pub fn summary(results: &[StepResult]) -> serde_json::Value {
+    let mut steps = serde_json::Map::new();
+    for r in results {
+        let mut row = serde_json::Map::new();
+        row.insert("outcome".into(), json!(if r.ok { "ok" } else { "failed" }));
+        for key in [
+            "errors",
+            "declared",
+            "waiting_for_gate",
+            "archived",
+            "empty",
+        ] {
+            row.insert(key.into(), json!(r.counts.get(key).copied().unwrap_or(0)));
+        }
+        steps.insert(r.name.into(), row.into());
+    }
+    json!({"summary": steps})
+}
+
 /// Runs every step on its own. Returns the names of the steps that failed.
+#[cfg(test)]
 pub fn run_steps(steps: &[Step]) -> Vec<&'static str> {
-    let mut failed = Vec::new();
+    run_collect(steps)
+        .iter()
+        .filter(|r| !r.ok)
+        .map(|r| r.name)
+        .collect()
+}
+
+/// Runs every step on its own and returns what each ended in, with the counts its command printed on standard error
+/// (the lines are passed on unchanged). A Noop is ok with no counts.
+pub fn run_collect(steps: &[Step]) -> Vec<StepResult> {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+    let mut results = Vec::new();
     for step in steps {
+        let mut counts = BTreeMap::new();
         let outcome = match &step.action {
             Action::Noop(why) => {
                 println!(
@@ -108,11 +174,33 @@ pub fn run_steps(steps: &[Step]) -> Vec<&'static str> {
             }
             Action::Command { program, args, env } => {
                 println!("{}", json!({"step": step.name, "outcome": "start"}));
-                match Command::new(program).args(args).envs(env).status() {
-                    Ok(status) if status.success() => true,
-                    Ok(status) => {
-                        eprintln!("daily: step {} exited with {status}", step.name);
-                        false
+                match Command::new(program)
+                    .args(args)
+                    .envs(env)
+                    .stderr(Stdio::piped())
+                    .spawn()
+                {
+                    Ok(mut child) => {
+                        if let Some(stderr) = child.stderr.take() {
+                            for line in BufReader::new(stderr).lines().map_while(|l| l.ok()) {
+                                eprintln!("{line}");
+                                absorb(&mut counts, &line);
+                            }
+                        }
+                        match child.wait() {
+                            Ok(status) if status.success() => true,
+                            Ok(status) => {
+                                eprintln!("daily: step {} exited with {status}", step.name);
+                                false
+                            }
+                            Err(error) => {
+                                eprintln!(
+                                    "daily: step {} could not be waited for: {error}",
+                                    step.name
+                                );
+                                false
+                            }
+                        }
                     }
                     Err(error) => {
                         eprintln!("daily: step {} could not start: {error}", step.name);
@@ -127,11 +215,13 @@ pub fn run_steps(steps: &[Step]) -> Vec<&'static str> {
                 json!({"step": step.name, "outcome": if outcome { "ok" } else { "failed" }})
             );
         }
-        if !outcome {
-            failed.push(step.name);
-        }
+        results.push(StepResult {
+            name: step.name,
+            ok: outcome,
+            counts,
+        });
     }
-    failed
+    results
 }
 
 fn credential(dir: &Path, name: &str) -> Option<String> {
@@ -432,7 +522,11 @@ pub fn run(options: Options) -> Result<()> {
         &options.only,
         options.repository.as_deref(),
     );
-    let failed = run_steps(&steps);
+    let results = run_collect(&steps);
+    let summary = summary(&results);
+    println!("{summary}");
+    eprintln!("daily: summary {summary}");
+    let failed: Vec<&str> = results.iter().filter(|r| !r.ok).map(|r| r.name).collect();
     if failed.is_empty() {
         Ok(())
     } else {
@@ -450,6 +544,48 @@ mod tests {
             args: args.iter().map(|a| (*a).to_owned()).collect(),
             env: BTreeMap::new(),
         }
+    }
+
+    #[test]
+    fn digest_lines_are_collected_per_step_summed_and_summarised() {
+        let steps = [
+            Step {
+                name: "native",
+                action: cmd(
+                    "sh",
+                    &[
+                        "-c",
+                        r#"echo 'cfrg-digest {"errors":2,"declared":23}' >&2; echo 'cfrg-digest {"empty":5,"archived":1}' >&2; echo 'cfrg-digest {"errors":1}' >&2; echo noise >&2; exit 2"#,
+                    ],
+                ),
+            },
+            Step {
+                name: "sweep",
+                action: Action::Noop("nothing".into()),
+            },
+            Step {
+                name: "copy",
+                action: cmd("true", &[]),
+            },
+        ];
+        let results = run_collect(&steps);
+        assert_eq!(
+            results.iter().map(|r| r.ok).collect::<Vec<_>>(),
+            [false, true, true]
+        );
+        let s = summary(&results);
+        assert_eq!(
+            s["summary"]["native"],
+            json!({"outcome":"failed","errors":3,"declared":23,"waiting_for_gate":0,"archived":1,"empty":5})
+        );
+        assert_eq!(s["summary"]["sweep"]["outcome"], "ok");
+        assert_eq!(s["summary"]["copy"]["errors"], 0);
+        // A line that is not a digest, or has no numbers, adds nothing.
+        let mut c = BTreeMap::new();
+        absorb(&mut c, "cfrg-digest not json");
+        absorb(&mut c, r#"cfrg-digest {"errors":"x"}"#);
+        absorb(&mut c, "something else");
+        assert!(c.is_empty());
     }
 
     #[test]

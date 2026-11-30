@@ -1053,6 +1053,7 @@ fn summary(report: &[Value]) -> Value {
         exceptions.len(),
         stale.len()
     );
+    crate::daily::emit_digest(&json!({"errors":errors, "declared":exceptions.len()}));
     json!({"state":"summary", "errors":errors, "declared":exceptions.len(), "stale_exceptions":stale})
 }
 

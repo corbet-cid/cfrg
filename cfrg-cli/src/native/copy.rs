@@ -338,10 +338,12 @@ pub fn reconcile(
     let empty = count(&|r| r["state"] == "empty");
     let failing = count(&|r| r["state"] != "empty" && r["mirror"]["has_error"] == true);
     let total = count(&|r| r["destination"].is_string());
+    let archived = count(&|r| r["state"] == "archived");
     report.push(
         json!({"state":"summary", "repositories":total, "empty":empty, "mirror_errors":failing}),
     );
-    eprintln!("cfrg copy: {total} repositories, {empty} empty (nothing to mirror yet), {failing} mirrors with an error");
+    eprintln!("cfrg copy: {total} repositories, {empty} empty (nothing to mirror yet), {archived} archived, {failing} mirrors with an error");
+    crate::daily::emit_digest(&json!({"errors":failing, "empty":empty, "archived":archived}));
     // Admit every key on every pass: it is idempotent and heals a keys file that was lost.
     receiver.send(&admissions)?;
     Ok((report, incomplete))

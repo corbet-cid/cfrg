@@ -519,6 +519,11 @@ pub fn run(options: &Options) -> Result<()> {
     // created yet or has paused, are waiting states that exit 0.
     let digest = digest(&rows);
     eprintln!("cfrg settings: {digest}");
+    crate::daily::emit_digest(&json!({
+        "errors": digest["errors"].as_u64().unwrap_or(0) + digest["absent"].as_u64().unwrap_or(0),
+        "declared": digest["declared"],
+        "waiting_for_gate": digest["waiting_for_gate"],
+    }));
     println!(
         "{}",
         serde_json::to_string_pretty(&json!({
