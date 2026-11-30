@@ -70,7 +70,19 @@ fn absent_state(gate_manages_it: bool) -> &'static str {
     }
 }
 
-/// Whether a copy in this state leaves the run incomplete. A declared hold (`held-by-declaration`) and the gate's own
+/// The state of a copy that does not exist, by why: a declared hold first (the owner's word), then an empty primary
+/// (nothing to copy yet), then the GitHub gate; any other missing copy is an `absent` finding.
+fn missing_copy_state(held: bool, primary_empty: bool, gate_manages_it: bool) -> &'static str {
+    if held {
+        "held-by-declaration"
+    } else if primary_empty {
+        "empty"
+    } else {
+        absent_state(gate_manages_it)
+    }
+}
+
+/// Whether a copy in this state leaves the run incomplete. A declared hold (`held-by-declaration`), an empty primary (`empty`) and the gate's own
 /// states (`waiting-for-gate`, `gate-paused`, `gate-kill-switch`) are not findings; the write budget is a pacing limit
 /// that still means copies are out of line, so it stays one until it has drained.
 fn is_finding(state: &str) -> bool {
@@ -95,7 +107,7 @@ fn services_digest(rows: &[Value], lag: &pace::Lag, now: u64, stopped: &[&str]) 
             service.into(),
             json!({
                 "in_line": count(&["converged", "applied"]),
-                "waiting": count(&["waiting-for-gate", "gate-paused", "gate-kill-switch", "write-budget-spent", "planned", "stopped-by-service", "pending"]),
+                "waiting": count(&["empty", "waiting-for-gate", "gate-paused", "gate-kill-switch", "write-budget-spent", "planned", "stopped-by-service", "pending"]),
                 "failing": count(&["absent", "error", "drift"]),
                 "pending": pending,
                 "oldest_age_seconds_max": oldest,
@@ -117,6 +129,7 @@ fn digest(rows: &[Value]) -> Value {
         "errors": in_state(&["error"]),
         "absent": in_state(&["absent"]),
         "declared": in_state(&["held-by-declaration"]),
+        "empty": in_state(&["empty"]),
         "waiting_for_gate": in_state(&["waiting-for-gate", "gate-paused", "gate-kill-switch"]),
         "write_budget_spent": in_state(&["write-budget-spent"]),
         "stopped_by_service": in_state(&["stopped-by-service"]),
@@ -318,13 +331,29 @@ pub fn run(options: &Options) -> Result<()> {
             let mut on_primary = false;
             let outcome = (|| -> Result<Value> {
                 let Some(seen) = observe(&mut io, &target)? else {
-                    count.absent += 1;
-                    // A GitHub copy the gate manages (its catalogue lists it) is created by the gate under its own budgets:
-                    // it is waiting for the gate, not a failure. Any other absent copy stays an `absent` finding.
-                    let state = absent_state(
+                    // A missing copy that was never meant to exist is no finding: a declared hold covers it, or the
+                    // primary has no commit yet (the native step reports the same repositories as `empty`).
+                    // The branch is read only when no hold already answers.
+                    let empty = hold.is_none()
+                        && cfgj::native::branch_head(
+                            &mut io,
+                            &placement.source,
+                            &primary.path,
+                            &primary.settings.default_branch,
+                        )
+                        .inspect_err(|_| on_primary = true)?
+                        .is_none();
+                    let state = missing_copy_state(
+                        hold.is_some(),
+                        empty,
+                        // A GitHub copy the gate manages (its catalogue lists it) is created by the gate under its own
+                        // budgets: it is waiting for the gate, not a failure.
                         provider == Provider::Github
                             && github_copy_owned(&primary.path, dest.map(|(_, d)| d), &gate_repos),
                     );
+                    if state != "held-by-declaration" && state != "empty" {
+                        count.absent += 1;
+                    }
                     return Ok(
                         json!({"source":primary.path, "provider":name, "destination":path, "state":state}),
                     );
@@ -627,6 +656,7 @@ pub fn run(options: &Options) -> Result<()> {
         "services": services,
         "errors": digest["errors"].as_u64().unwrap_or(0) + digest["absent"].as_u64().unwrap_or(0),
         "declared": digest["declared"],
+        "empty": digest["empty"],
         "waiting_for_gate": digest["waiting_for_gate"],
         "stopped_by_service": digest["stopped_by_service"],
         "pending_corrections": pending,
@@ -776,6 +806,7 @@ mod tests {
     fn declared_holds_and_the_gates_waiting_states_are_not_findings() {
         for waiting in [
             "held-by-declaration",
+            "empty",
             "waiting-for-gate",
             "gate-paused",
             "gate-kill-switch",
@@ -823,12 +854,50 @@ mod tests {
     }
 
     #[test]
+    fn a_missing_copy_is_a_finding_unless_a_hold_or_an_empty_primary_explains_it() {
+        // An empty primary has nothing to copy: not a finding, not an error.
+        assert_eq!(missing_copy_state(false, true, false), "empty");
+        // A declared exception: the hold wins, even over an empty primary and over the gate.
+        assert_eq!(
+            missing_copy_state(true, false, false),
+            "held-by-declaration"
+        );
+        assert_eq!(missing_copy_state(true, true, true), "held-by-declaration");
+        // A copy that is really missing where one is declared is still a finding; the gate's own wait is not.
+        assert_eq!(missing_copy_state(false, false, false), "absent");
+        assert!(is_finding(missing_copy_state(false, false, false)));
+        assert_eq!(missing_copy_state(false, false, true), "waiting-for-gate");
+        assert!(!is_finding(missing_copy_state(false, true, true)));
+        assert!(!is_finding(missing_copy_state(true, false, false)));
+    }
+
+    #[test]
+    fn only_real_absent_rows_become_errors_in_the_run_summary() {
+        let rows: Vec<Value> = ["empty", "empty", "held-by-declaration", "absent", "error"]
+            .iter()
+            .map(|s| json!({"state": s}))
+            .collect();
+        let d = digest(&rows);
+        // The `errors` sent to the daily summary is errors + absent (run, below the digest print).
+        assert_eq!(
+            d["errors"].as_u64().unwrap() + d["absent"].as_u64().unwrap(),
+            2
+        );
+        assert_eq!(d["empty"], 2);
+        assert_eq!(d["declared"], 1);
+        // A correction pending longer than the lag threshold still reddens the run, independent of these states.
+        assert_eq!(pace::MAX_LAG_SECS, 24 * 3600);
+    }
+
+    #[test]
     fn the_digest_counts_each_waiting_kind_apart() {
         let rows: Vec<Value> = [
             "error",
             "absent",
             "absent",
             "held-by-declaration",
+            "empty",
+            "empty",
             "waiting-for-gate",
             "gate-paused",
             "write-budget-spent",
@@ -839,7 +908,7 @@ mod tests {
         .collect();
         assert_eq!(
             digest(&rows),
-            json!({"errors":1,"absent":2,"declared":1,"waiting_for_gate":2,"write_budget_spent":1,"stopped_by_service":0})
+            json!({"errors":1,"absent":2,"declared":1,"empty":2,"waiting_for_gate":2,"write_budget_spent":1,"stopped_by_service":0})
         );
     }
 
