@@ -848,7 +848,18 @@ fn execute(options: &Options) -> Result<(Vec<Value>, bool, Result<()>)> {
                             // after destination protection is reverified.
                             let old = mirror.take().ok_or("Missing mirror")?;
                             let name = old["remote_name"].as_str().ok_or("Missing remote name")?;
-                            api.delete(&mut io, name)?;
+                            if let Some(row) = remove_for_replacement(
+                                &mut io,
+                                &api,
+                                &placement.source,
+                                repo,
+                                &dest.path,
+                                name,
+                            )? {
+                                incomplete = true;
+                                report.push(row);
+                                return Ok(());
+                            }
                             mirrors.retain(|m| m["remote_name"] != old["remote_name"]);
                             replaced = Some(name.to_string());
                         } else {
@@ -1866,6 +1877,24 @@ fn with_archive_lifted<T>(
     result
 }
 
+/// Removes the mirror a replacement supersedes. An ARCHIVED repository answers HTTP 423 to the deletion: `delete_mirror` lifts the
+/// archive for it and puts it back. A refusal is a `delete-held` row for this one destination (the mirror stays), not an error.
+fn remove_for_replacement(
+    io: &mut dyn Transport,
+    api: &cfgj::native::Mirrors,
+    endpoint: &cfrg::native::Endpoint,
+    repo: &Repository,
+    destination: &str,
+    remote: &str,
+) -> Result<Option<Value>> {
+    Ok(match delete_mirror(io, api, endpoint, repo, remote)? {
+        Deleted::Yes => None,
+        Deleted::Held(reason) => Some(
+            json!({"source":repo.path, "destination":destination, "state":"delete-held", "reason":reason}),
+        ),
+    })
+}
+
 enum Deleted {
     Yes,
     Held(String),
@@ -2849,6 +2878,56 @@ mod tests {
             delete_mirror(&mut io, &api, &placement.source, repo, "remote_mirror_x").unwrap(),
             Deleted::Held(_)
         ));
+    }
+
+    #[test]
+    fn replacing_a_mirror_of_an_archived_repository_lifts_the_archive_and_a_refusal_is_a_hold_row()
+    {
+        struct Seq(Vec<(&'static str, u16)>, Vec<String>);
+        impl Transport for Seq {
+            fn send(
+                &mut self,
+                r: cfrg::native::http::Request,
+            ) -> Result<cfrg::native::http::Response> {
+                self.1.push(format!("{} {}", r.method, r.path));
+                let (m, status) = self.0.remove(0);
+                assert_eq!(m, r.method);
+                Ok(cfrg::native::http::Response {
+                    status,
+                    body: Value::Null,
+                })
+            }
+        }
+        let placement = Placement::from_document(
+            br#"{"schema":1,"source":{"origin":"https://forge.example","token_env":"T"},"repositories":[{"path":"o/r","source_id":1,"private":false,"default_branch":"main","content":"native-git","hold":null,"destinations":[]}]}"#,
+        )
+        .unwrap();
+        let repo = &placement.repositories[0];
+        let api = cfgj::native::Mirrors {
+            endpoint: &placement.source,
+            repository: repo,
+        };
+        // HTTP 423 on the deletion: unarchive, delete, archive again; nothing to report.
+        let mut io = Seq(
+            vec![
+                ("DELETE", 423),
+                ("PATCH", 200),
+                ("DELETE", 204),
+                ("PATCH", 200),
+            ],
+            vec![],
+        );
+        let row =
+            remove_for_replacement(&mut io, &api, &placement.source, repo, "o/r", "m").unwrap();
+        assert!(row.is_none());
+        assert_eq!(io.1.len(), 4);
+        // Unarchiving refused: a delete-held row, the mirror is left in place.
+        let mut io = Seq(vec![("DELETE", 423), ("PATCH", 403)], vec![]);
+        let row = remove_for_replacement(&mut io, &api, &placement.source, repo, "o/r", "m")
+            .unwrap()
+            .unwrap();
+        assert_eq!(row["state"], "delete-held");
+        assert_eq!(row["destination"], "o/r");
     }
 
     #[test]
