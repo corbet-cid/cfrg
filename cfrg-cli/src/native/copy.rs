@@ -135,6 +135,17 @@ fn plain_branch(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"._/-".contains(&b))
 }
 
+/// The error git gives when a push mirror has no ref to send: the primary repository has no commit yet.
+/// Nothing is wrong with the destination, the mirror starts working with the first commit.
+const NO_REFS: &str = "No refs in common and none specified";
+
+/// Whether the mirror's last error says that its repository is empty (PROPOSAL of the state name: `empty`).
+pub fn is_empty_error(mirror: &Value) -> bool {
+    mirror["last_error"]
+        .as_str()
+        .is_some_and(|e| e.contains(NO_REFS))
+}
+
 /// Whether a Forgejo mirror is one of the copy (its address is on the copy host).
 pub fn is_copy_mirror(copy: Option<&Copy>, mirror: &Value) -> bool {
     copy.is_some_and(|c| {
@@ -305,8 +316,24 @@ pub fn reconcile(
                 .ok_or("Mirror without a public key")?;
             admissions.push(format!("admit {} {key}", repo.path));
         }
+        // A repository without a commit cannot be pushed: its mirror stays and is reported as `empty`, never as a failure
+        // and never as incomplete (this function sets `incomplete` only for work left undone, not for a mirror's own error).
+        let state = if is_empty_error(&mirror) && matches!(state, "current" | "interval-drift") {
+            "empty"
+        } else {
+            state
+        };
         report.push(row(state, Some(&mirror)));
     }
+    // The summary counts empty repositories apart, so a real mirror failure is not hidden among them.
+    let count = |f: &dyn Fn(&Value) -> bool| report.iter().filter(|r| f(r)).count();
+    let empty = count(&|r| r["state"] == "empty");
+    let failing = count(&|r| r["state"] != "empty" && r["mirror"]["has_error"] == true);
+    let total = count(&|r| r["destination"].is_string());
+    report.push(
+        json!({"state":"summary", "repositories":total, "empty":empty, "mirror_errors":failing}),
+    );
+    eprintln!("cfrg copy: {total} repositories, {empty} empty (nothing to mirror yet), {failing} mirrors with an error");
     // Admit every key on every pass: it is idempotent and heals a keys file that was lost.
     receiver.send(&admissions)?;
     Ok((report, incomplete))
@@ -352,6 +379,9 @@ mod tests {
                 "interval": interval, "sync_on_commit": true, "branch_filter": "",
                 "public_key": format!("ssh-ed25519 KEY{}", self.serial), "last_error": "", "last_update": "x",
             }));
+        }
+        fn fail(&mut self, path: &str, error: &str) {
+            self.mirrors.get_mut(path).unwrap()[0]["last_error"] = json!(error);
         }
     }
     impl Transport for Forge {
@@ -448,6 +478,7 @@ mod tests {
         assert!(!incomplete);
         let states: Vec<_> = rows
             .iter()
+            .filter(|r| r["state"] != "summary")
             .map(|r| (r["source"].as_str().unwrap(), r["state"].as_str().unwrap()))
             .collect();
         assert_eq!(
@@ -503,7 +534,8 @@ mod tests {
         )
         .unwrap();
         assert!(!incomplete);
-        assert_eq!(rows.len(), 1);
+        assert_eq!(rows.len(), 2, "the repository and the summary");
+        assert_eq!(rows[1]["state"], "summary");
         assert_eq!(
             (rows[0]["source"].as_str(), rows[0]["state"].as_str()),
             (Some("org/plain"), Some("created"))
@@ -609,6 +641,41 @@ mod tests {
         assert_eq!(
             (rows[0]["state"].as_str(), rows[1]["state"].as_str()),
             (Some("current"), Some("create-planned"))
+        );
+    }
+
+    #[test]
+    fn an_empty_repository_is_reported_empty_keeps_its_mirror_and_never_fails_the_run() {
+        let mut forge = Forge::default()
+            .repo(1, "org/full", false, false)
+            .repo(2, "org/blank", false, false)
+            .repo(3, "org/broken", false, false);
+        for p in ["org/full", "org/blank", "org/broken"] {
+            forge.mirror(p, &format!("ssh://192.0.2.6/{p}.git"), "10m0s");
+        }
+        forge.fail("org/blank", "push failed: No refs in common and none specified; doing nothing. Perhaps you should specify a branch.");
+        forge.fail("org/broken", "push failed: permission denied");
+        let mut host = Host::default();
+        let (rows, incomplete) =
+            reconcile(&copy(), &source(), &mut forge, &mut host, true, None).unwrap();
+        assert!(
+            !incomplete && forge.writes.is_empty(),
+            "the mirror stays untouched"
+        );
+        let states: Vec<_> = rows.iter().map(|r| r["state"].as_str().unwrap()).collect();
+        assert_eq!(states, ["current", "empty", "current", "summary"]);
+        let summary = rows.last().unwrap();
+        assert_eq!(
+            (
+                summary["repositories"].as_u64(),
+                summary["empty"].as_u64(),
+                summary["mirror_errors"].as_u64()
+            ),
+            (Some(3), Some(1), Some(1))
+        );
+        assert!(
+            host.lines.iter().any(|l| l.starts_with("admit org/blank ")),
+            "its key is still admitted"
         );
     }
 
