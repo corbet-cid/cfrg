@@ -300,11 +300,11 @@ dependencies = [
 [[package]]
 name = "cbkt"
 version = "0.1.0"
-source = "git+https://git.corbet.ch/corbet-libre/cbkt?rev=03dd64489a007590a7274d73087ea4aa217a83a5#7d18d7c5303a86723b8acd3c644f91969c341291"
+source = "git+https://git.corbet.ch/corbet-libre/cbkt?rev=03dd64489a007590a7274d73087ea4aa217a83a5#03dd64489a007590a7274d73087ea4aa217a83a5"
 dependencies = [
  "cfrg",
  "serde_json",
- "sha2 0.10.9",
+ "sha2 0.11.2",
 ]
 
 [[package]]
@@ -2677,7 +2677,7 @@ version = "0.8.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c1c97747dbf44bb1ca44a561ece23508e99cb592e862f22222dcf42f51d1e451"
 dependencies = [
- "heck 0.5.0",
+ "heck 0.4.1",
  "proc-macro2",
  "quote",
  "syn 2.0.119",
