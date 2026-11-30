@@ -940,6 +940,7 @@ impl<'a> Session<'a> {
             "operation": "wiki",
             "apply": self.options.write,
             "complete": !self.incomplete,
+            "declared": self.rows.iter().filter(|r| r["reason"] == "declared-hold").count(),
             "push": counts,
             "link": self.link_counts,
             "pushes": self.pushes,

@@ -331,8 +331,14 @@ fn execute(options: &Options) -> Result<(Vec<Value>, bool, Result<()>)> {
             }
             let source_held = !placement.mirrorable(declared);
             if source_held {
-                report.push(json!({"source":declared.path, "state":"exception", "reason":declared.hold.as_deref().unwrap_or("content/profile exception")}));
-                incomplete = true;
+                // A DECLARED exception is the owner's word, not a failure: it is a row and a count, never `incomplete`.
+                // One that is no longer needed (every declared destination already has a working mirror) is flagged `stale`.
+                let mut exception = json!({"source":declared.path, "state":"exception", "declared":true, "reason":declared.hold.as_deref().unwrap_or("content/profile exception")});
+                if declared.hold.is_some() && stale_exception(&mut io, &placement.source, declared)
+                {
+                    exception["stale"] = json!(true);
+                }
+                report.push(exception);
                 // Only an explicit `remote_name` claim keeps a held repository in the pass; `adopt`
                 // is what lists the mirrors a held repository has.
                 if !declared
@@ -500,14 +506,14 @@ fn execute(options: &Options) -> Result<(Vec<Value>, bool, Result<()>)> {
                         );
                         io.save()?;
                     }
-                    let held = source_held
-                        || dest.hold.is_some()
-                        || io
-                            .state
-                            .windows
-                            .get(&workspace_scope)
-                            .is_some_and(|w| w.status == 402);
-                    if held {
+                    // A declared hold (source or destination) is not a failure; a provider window that refuses (HTTP 402) is.
+                    let refused = io
+                        .state
+                        .windows
+                        .get(&workspace_scope)
+                        .is_some_and(|w| w.status == 402);
+                    let held = source_held || dest.hold.is_some() || refused;
+                    if refused {
                         incomplete = true;
                     }
                     if dest.absent || held {
@@ -985,7 +991,69 @@ fn execute(options: &Options) -> Result<(Vec<Value>, bool, Result<()>)> {
         incomplete |= open;
         Ok(())
     });
+    if !copy_only {
+        report.push(summary(&report));
+    }
     Ok((report, incomplete, result))
+}
+
+/// Whether a held repository's declared destinations all have a working mirror already (an address ending in the
+/// destination's path and no last error): its exception is then no longer needed. A read that fails says "not stale".
+fn stale_exception(
+    io: &mut dyn cfrg::native::http::Transport,
+    source: &cfrg::native::Endpoint,
+    declared: &Repository,
+) -> bool {
+    let wanted: Vec<String> = declared
+        .destinations
+        .iter()
+        .filter(|d| !d.absent)
+        .map(|d| d.path.to_ascii_lowercase())
+        .collect();
+    if wanted.is_empty() {
+        return false;
+    }
+    let api = cfgj::native::Mirrors {
+        endpoint: source,
+        repository: declared,
+    };
+    let Ok(mirrors) = api.list(io) else {
+        return false;
+    };
+    stale_by_mirrors(&wanted, &mirrors)
+}
+
+fn stale_by_mirrors(wanted: &[String], mirrors: &[Value]) -> bool {
+    wanted.iter().all(|path| {
+        mirrors.iter().any(|m| {
+            let address = m["remote_address"]
+                .as_str()
+                .unwrap_or_default()
+                .trim_end_matches(".git")
+                .to_ascii_lowercase();
+            address.ends_with(&format!("/{path}")) && m["last_error"].as_str() == Some("")
+        })
+    })
+}
+
+/// One row for the log: how many exceptions are declared, and which of them are stale (not red, but the list stays honest).
+fn summary(report: &[Value]) -> Value {
+    let exceptions: Vec<&Value> = report
+        .iter()
+        .filter(|r| r["state"] == "exception")
+        .collect();
+    let stale: Vec<&str> = exceptions
+        .iter()
+        .filter(|r| r["stale"] == true)
+        .filter_map(|r| r["source"].as_str())
+        .collect();
+    let errors = report.iter().filter(|r| r["state"] == "error").count();
+    eprintln!(
+        "cfrg native: {errors} errors, {} declared exceptions ({} stale)",
+        exceptions.len(),
+        stale.len()
+    );
+    json!({"state":"summary", "errors":errors, "declared":exceptions.len(), "stale_exceptions":stale})
 }
 
 /// The Actions pass over the contributed repositories of the source forge (operating model R10, R11). Reads each one;
@@ -2725,6 +2793,35 @@ mod tests {
             delete_mirror(&mut io, &api, &placement.source, repo, "remote_mirror_x").unwrap(),
             Deleted::Held(_)
         ));
+    }
+
+    #[test]
+    fn the_summary_counts_declared_exceptions_names_the_stale_ones_and_counts_errors() {
+        let report = vec![
+            json!({"source":"o/a","state":"exception","declared":true}),
+            json!({"source":"o/b","state":"exception","declared":true,"stale":true}),
+            json!({"source":"o/c","state":"error","error":"x"}),
+            json!({"source":"o/d","state":"configured"}),
+        ];
+        assert_eq!(
+            summary(&report),
+            json!({"state":"summary","errors":1,"declared":2,"stale_exceptions":["o/b"]})
+        );
+    }
+
+    #[test]
+    fn an_exception_is_stale_only_when_every_declared_destination_has_a_working_mirror() {
+        let ok = json!({"remote_address":"ssh://git@bitbucket.org/ws/Repo.git","last_error":""});
+        let broken =
+            json!({"remote_address":"https://gitlab.com/g/repo.git","last_error":"push failed"});
+        let wanted = |p: &[&str]| p.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(stale_by_mirrors(&wanted(&["ws/repo"]), &[ok.clone()]));
+        assert!(!stale_by_mirrors(
+            &wanted(&["ws/repo", "g/repo"]),
+            &[ok.clone(), broken]
+        ));
+        assert!(!stale_by_mirrors(&wanted(&["ws/other"]), &[ok]));
+        assert!(!stale_by_mirrors(&wanted(&["ws/repo"]), &[]));
     }
 
     #[test]
