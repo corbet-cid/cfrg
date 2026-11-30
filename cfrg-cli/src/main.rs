@@ -26,6 +26,7 @@ mod daily;
 mod delete;
 mod gate;
 mod land;
+mod metrics;
 mod native;
 mod observe;
 mod relay;

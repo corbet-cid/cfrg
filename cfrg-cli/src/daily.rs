@@ -64,6 +64,12 @@ pub struct Options {
     /// Override of the wiki deploy key's id on GitLab (it is otherwise found by the key's fingerprint).
     #[arg(long, env = "DAILY_WIKI_KEY_ID")]
     wiki_key_id: Option<u64>,
+    /// The Prometheus text file the run writes at its end (node_exporter's textfile directory); absent: nothing is written.
+    #[arg(long, env = "CFRG_METRICS_FILE")]
+    metrics_file: Option<PathBuf>,
+    /// The directory of the settings lag books (when each pending correction was first seen); it must outlive the run.
+    #[arg(long, env = "CFRG_LAG_DIR")]
+    lag_dir: Option<PathBuf>,
     /// Look only: every step plans or tests, nothing is written.
     #[arg(long, env = "DAILY_DRY_RUN")]
     dry: bool,
@@ -122,14 +128,26 @@ fn absorb(into: &mut BTreeMap<String, u64>, line: &str) {
     else {
         return;
     };
+    let mut add = |key: String, n: u64| {
+        let slot = into.entry(key.clone()).or_default();
+        // `*_max` counts (an age, a flag) keep the largest value; every other count is summed.
+        if key.ends_with("_max") {
+            *slot = (*slot).max(n);
+        } else {
+            *slot += n;
+        }
+    };
     for (key, number) in value.as_object().into_iter().flatten() {
         if let Some(n) = number.as_u64() {
-            let slot = into.entry(key.clone()).or_default();
-            // `*_max` counts (an age) keep the largest value; every other count is summed.
-            if key.ends_with("_max") {
-                *slot = (*slot).max(n);
-            } else {
-                *slot += n;
+            add(key.clone(), n);
+        } else if key == "services" {
+            // `services`: {service: {count: n}} becomes `svc.<service>.<count>`.
+            for (service, counts) in number.as_object().into_iter().flatten() {
+                for (name, n) in counts.as_object().into_iter().flatten() {
+                    if let Some(n) = n.as_u64() {
+                        add(format!("svc.{service}.{name}"), n);
+                    }
+                }
             }
         }
     }
@@ -392,6 +410,9 @@ pub fn plan(options: &Options, exe: &Path) -> Vec<Step> {
         }
     };
     let mut settings_args: Vec<String> = Vec::new();
+    if let Some(dir) = &options.lag_dir {
+        settings_args.extend(["--lag-dir".into(), dir.display().to_string()]);
+    }
     if options.gate_catalog.is_file() {
         settings_args.extend([
             "--github-gate-catalog".into(),
@@ -571,6 +592,12 @@ pub fn select(steps: Vec<Step>, only: &[String], repository: Option<&str>) -> Ve
         .collect()
 }
 
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
 pub fn run(options: Options) -> Result<()> {
     let exe = std::env::current_exe()?;
     fs::create_dir_all(&options.state).ok();
@@ -580,10 +607,21 @@ pub fn run(options: Options) -> Result<()> {
         &options.only,
         options.repository.as_deref(),
     );
+    let started = unix_now();
     let results = run_collect(&steps);
     let summary = summary(&results);
     println!("{summary}");
     eprintln!("daily: summary {summary}");
+    if let Some(file) = &options.metrics_file {
+        // The end timestamp only here: the run reached its summary. A failed write is logged, never fatal.
+        let text = crate::metrics::render(&results, started, Some(unix_now()));
+        if let Err(error) = crate::metrics::write_atomic(file, &text) {
+            eprintln!(
+                "daily: metrics file {} not written: {error}",
+                file.display()
+            );
+        }
+    }
     let failed: Vec<&str> = results.iter().filter(|r| !r.ok).map(|r| r.name).collect();
     if failed.is_empty() {
         Ok(())
@@ -647,6 +685,20 @@ mod tests {
     }
 
     #[test]
+    fn per_service_counts_are_flattened_summed_and_the_max_ones_keep_the_largest() {
+        let mut c = BTreeMap::new();
+        for line in [
+            r#"cfrg-digest {"services":{"github":{"in_line":2,"oldest_age_seconds_max":50,"stopped_max":0}}}"#,
+            r#"cfrg-digest {"services":{"github":{"in_line":3,"oldest_age_seconds_max":90,"stopped_max":1}}}"#,
+        ] {
+            absorb(&mut c, line);
+        }
+        assert_eq!(c["svc.github.in_line"], 5);
+        assert_eq!(c["svc.github.oldest_age_seconds_max"], 90);
+        assert_eq!(c["svc.github.stopped_max"], 1);
+    }
+
+    #[test]
     fn a_failing_step_does_not_stop_the_next_and_fails_the_run() {
         let steps = [
             Step {
@@ -697,6 +749,8 @@ mod tests {
             serve_config: "/nonexistent-serve-config.json".into(),
             copy_script: "/nonexistent-copy.sh".into(),
             max_writes: 20,
+            metrics_file: None,
+            lag_dir: None,
             wiki_key_id: None,
             dry,
             only: Vec::new(),

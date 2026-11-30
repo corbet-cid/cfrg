@@ -77,6 +77,35 @@ fn is_finding(state: &str) -> bool {
     matches!(state, "planned" | "absent" | "write-budget-spent")
 }
 
+/// Per forge: how many copies are in line, waiting (for the gate, its budget or a stop) or failing, how many corrections are
+/// pending and the age in seconds of the oldest, and whether the service stopped this run. The numbers of the metrics file.
+fn services_digest(rows: &[Value], lag: &pace::Lag, now: u64, stopped: &[&str]) -> Value {
+    let mut out = serde_json::Map::new();
+    for service in ["github", "gitlab", "bitbucket"] {
+        let count = |states: &[&str]| {
+            rows.iter()
+                .filter(|r| {
+                    r["provider"] == service
+                        && r["state"].as_str().is_some_and(|s| states.contains(&s))
+                })
+                .count()
+        };
+        let (pending, oldest) = lag.report_for(service, now);
+        out.insert(
+            service.into(),
+            json!({
+                "in_line": count(&["converged", "applied"]),
+                "waiting": count(&["waiting-for-gate", "gate-paused", "gate-kill-switch", "write-budget-spent", "planned", "stopped-by-service", "pending"]),
+                "failing": count(&["absent", "error", "drift"]),
+                "pending": pending,
+                "oldest_age_seconds_max": oldest,
+                "stopped_max": u64::from(stopped.contains(&service)),
+            }),
+        );
+    }
+    Value::Object(out)
+}
+
 /// What is left, in one object, for the log: only `errors` and `absent` are findings.
 fn digest(rows: &[Value]) -> Value {
     let in_state = |states: &[&str]| {
@@ -168,7 +197,16 @@ pub fn run(options: &Options) -> Result<()> {
     // Per-service request gates (spacing and budget) and the lag book: when each pending correction was first seen.
     let mut gates: BTreeMap<&'static str, pace::Gate> = BTreeMap::new();
     let mut clock = pace::SystemClock;
-    let lag_file = options.state.with_extension("lag.json");
+    let lag_name = options
+        .state
+        .with_extension("lag.json")
+        .file_name()
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| "settings.lag.json".into());
+    let lag_file = match &options.lag_dir {
+        Some(dir) => dir.join(lag_name),
+        None => options.state.with_extension("lag.json"),
+    };
     let mut lag = pace::Lag::load(&lag_file);
     let started = pace::Clock::now(&clock);
     let mut primaries = cfgj::native::list_primaries(&mut io, &placement.source)?;
@@ -579,7 +617,14 @@ pub fn run(options: &Options) -> Result<()> {
     digest["oldest_pending_hours"] = json!(oldest / 3600);
     digest["requests"] = json!(gates.values().map(pace::Gate::used).sum::<u64>());
     eprintln!("cfrg settings: {digest}");
+    let services = services_digest(
+        &rows,
+        &lag,
+        pace::Clock::now(&clock),
+        &stopped.keys().copied().collect::<Vec<_>>(),
+    );
     crate::daily::emit_digest(&json!({
+        "services": services,
         "errors": digest["errors"].as_u64().unwrap_or(0) + digest["absent"].as_u64().unwrap_or(0),
         "declared": digest["declared"],
         "waiting_for_gate": digest["waiting_for_gate"],
@@ -712,6 +757,7 @@ mod tests {
             max_writes: None,
             min_interval_secs: None,
             max_requests: None,
+            lag_dir: None,
             github_kill_switch: None,
             github_paused_dir: None,
             github_gate_catalog: None,
@@ -746,6 +792,34 @@ mod tests {
             "absent",
             "a copy nobody will create stays red"
         );
+    }
+
+    #[test]
+    fn the_services_digest_sorts_copies_per_forge_and_carries_the_lag() {
+        let row = |p: &str, s: &str| json!({"provider": p, "state": s});
+        let rows = vec![
+            row("github", "converged"),
+            row("github", "waiting-for-gate"),
+            row("github", "drift"),
+            row("gitlab", "applied"),
+            row("gitlab", "write-budget-spent"),
+            row("bitbucket", "absent"),
+            row("bitbucket", "not-owned"),
+        ];
+        let mut lag = pace::Lag::default();
+        lag.observe("github:o/a", true, 100);
+        lag.observe("gitlab:o/b", true, 400);
+        let d = services_digest(&rows, &lag, 1000, &["github"]);
+        assert_eq!(
+            d["github"],
+            json!({"in_line":1,"waiting":1,"failing":1,"pending":1,"oldest_age_seconds_max":900,"stopped_max":1})
+        );
+        assert_eq!(d["gitlab"]["in_line"], 1);
+        assert_eq!(d["gitlab"]["waiting"], 1);
+        assert_eq!(d["gitlab"]["oldest_age_seconds_max"], 600);
+        assert_eq!(d["gitlab"]["stopped_max"], 0);
+        assert_eq!(d["bitbucket"]["failing"], 1, "not-owned counts nowhere");
+        assert_eq!(d["bitbucket"]["pending"], 0);
     }
 
     #[test]

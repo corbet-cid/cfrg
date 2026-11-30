@@ -58,6 +58,10 @@ pub struct Options {
     /// `settings` only (PROPOSAL): writing requests per service and run (default 240 for GitHub, none for the others).
     #[arg(long)]
     max_requests: Option<u64>,
+    /// `settings` only: the directory of the lag book (when each pending correction was first seen); it must survive between runs
+    /// (default: beside the state file).
+    #[arg(long, env = "CFRG_LAG_DIR")]
+    lag_dir: Option<PathBuf>,
     /// `settings` only: the write gate's kill switch; while it exists no GitHub copy is written.
     #[arg(long)]
     github_kill_switch: Option<PathBuf>,
@@ -192,6 +196,7 @@ pub fn verify(placement: &Path, state: &Path, repository: Option<&str>) -> Resul
         max_writes: None,
         min_interval_secs: None,
         max_requests: None,
+        lag_dir: None,
         github_kill_switch: None,
         github_paused_dir: None,
         github_gate_catalog: None,
@@ -224,6 +229,7 @@ pub fn rename(placement: &Path, state: &Path, repository: Option<&str>) -> Resul
         max_writes: None,
         min_interval_secs: None,
         max_requests: None,
+        lag_dir: None,
         github_kill_switch: None,
         github_paused_dir: None,
         github_gate_catalog: None,
@@ -2014,6 +2020,7 @@ mod tests {
             max_writes: None,
             min_interval_secs: None,
             max_requests: None,
+            lag_dir: None,
             github_kill_switch: kill,
             github_paused_dir: paused,
             github_gate_catalog: catalog,

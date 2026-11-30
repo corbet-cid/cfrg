@@ -149,6 +149,22 @@ impl Lag {
             .map(|(_, t)| *t)
             .min()
     }
+    /// How many are pending on one service (`github`, `gitlab`, `bitbucket`) and the age in seconds of the oldest.
+    pub fn report_for(&self, service: &str, now: u64) -> (u64, u64) {
+        let prefix = format!("{service}:");
+        let times: Vec<u64> = self
+            .first_seen
+            .iter()
+            .filter(|(k, _)| k.starts_with(&prefix))
+            .map(|(_, t)| *t)
+            .collect();
+        let oldest = times
+            .iter()
+            .map(|t| now.saturating_sub(*t))
+            .max()
+            .unwrap_or(0);
+        (times.len() as u64, oldest)
+    }
     /// How many are pending and the age in seconds of the oldest.
     pub fn report(&self, now: u64) -> (u64, u64) {
         let oldest = self
@@ -268,6 +284,7 @@ mod tests {
         let file = dir.path().join("lag.json");
         lag.save(&file);
         assert_eq!(Lag::load(&file).report(1100), (2, 1000));
+        assert_eq!(lag.report_for("github", 1100), (0, 0));
         assert_eq!(Lag::load(&dir.path().join("none")).report(5), (0, 0));
         assert_eq!(lag.first_seen_of("a"), None);
         lag.observe("github:o/a", true, 50);

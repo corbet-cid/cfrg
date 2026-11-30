@@ -343,7 +343,12 @@ pub fn reconcile(
         json!({"state":"summary", "repositories":total, "empty":empty, "mirror_errors":failing}),
     );
     eprintln!("cfrg copy: {total} repositories, {empty} empty (nothing to mirror yet), {archived} archived, {failing} mirrors with an error");
-    crate::daily::emit_digest(&json!({"errors":failing, "empty":empty, "archived":archived}));
+    // The git copy on srv is the service `srv`: in line = healthy mirrors, waiting = empty or archived repositories, failing = mirrors with an error.
+    let in_line = total.saturating_sub(empty + archived + failing);
+    crate::daily::emit_digest(&json!({
+        "errors": failing, "empty": empty, "archived": archived,
+        "services": {"srv": {"in_line": in_line, "waiting": empty + archived, "failing": failing}},
+    }));
     // Admit every key on every pass: it is idempotent and heals a keys file that was lost.
     receiver.send(&admissions)?;
     Ok((report, incomplete))
