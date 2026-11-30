@@ -1381,8 +1381,7 @@ fn forge_of(mirror: &Value) -> String {
         .and_then(|address| address.split_once("://"))
         .and_then(|(_, rest)| rest.split('/').next())
         .and_then(|authority| authority.rsplit('@').next())
-        .unwrap_or("unknown")
-        .to_string()
+        .map_or_else(|| "unknown".to_string(), cfrg::replicate::canonical_host)
 }
 
 /// `--operation adopt` for one repository: every push mirror, owned or foreign. Reads only.
@@ -1484,7 +1483,7 @@ fn mirror_named(mirrors: &[Value], dest: &Destination, names: &[String]) -> Resu
         .collect();
     let mut found: Vec<Value> = mirrors
         .iter()
-        .filter(|m| urls.iter().any(|url| cfgj::native::address_matches(m, url)))
+        .filter(|m| urls.iter().any(|url| address_or_legacy_matches(m, url)))
         .cloned()
         .collect();
     if found.len() > 1 {
@@ -1503,7 +1502,23 @@ fn same_host(mirror: &Value, url: &str) -> bool {
     mirror["remote_address"]
         .as_str()
         .and_then(host)
-        .is_some_and(|found| Some(found) == host(url))
+        .is_some_and(|found| {
+            Some(cfrg::replicate::canonical_host(found))
+                == host(url).map(cfrg::replicate::canonical_host)
+        })
+}
+
+/// The address `url` had before Bitbucket moved Git over SSH to `ssh.bitbucket.org`: an existing mirror may still carry it.
+fn legacy_bitbucket_ssh(url: &str) -> Option<String> {
+    let rest = url.strip_prefix("ssh://git@ssh.bitbucket.org/")?;
+    Some(format!("ssh://git@bitbucket.org/{rest}"))
+}
+
+/// Whether `mirror` points at `url` or, for a Bitbucket SSH address, at the same repository on the old SSH host.
+/// A match on the old host is ours but outdated: `cfgj::native::matches` (exact address) then fails and the mirror is replaced.
+fn address_or_legacy_matches(mirror: &Value, url: &str) -> bool {
+    cfgj::native::address_matches(mirror, url)
+        || legacy_bitbucket_ssh(url).is_some_and(|old| cfgj::native::address_matches(mirror, &old))
 }
 
 fn all_mirrors_managed(mirrors: &[Value], managed: &[Value]) -> bool {
@@ -2381,6 +2396,46 @@ mod tests {
         );
     }
 
+    #[test]
+    fn an_old_bitbucket_ssh_host_is_ours_but_outdated_and_the_new_host_is_never_foreign() {
+        let new = "ssh://git@ssh.bitbucket.org/ws/repo.git";
+        let old = mirror("m", "ssh://bitbucket.org/ws/repo.git");
+        let old_with_user = mirror("m", "ssh://git@bitbucket.org/ws/repo.git");
+        let current = mirror("m", "ssh://ssh.bitbucket.org/ws/repo.git");
+        for m in [&old, &old_with_user, &current] {
+            assert!(address_or_legacy_matches(m, new));
+        }
+        // Only the exact address is current: the old host fails `matches`, so the mirror is replaced.
+        assert!(!cfgj::native::address_matches(&old, new));
+        assert!(!cfgj::native::address_matches(&old_with_user, new));
+        assert!(cfgj::native::address_matches(&current, new));
+        // Another repository on the old host is not this destination.
+        assert!(!address_or_legacy_matches(
+            &mirror("m", "ssh://bitbucket.org/ws/other.git"),
+            new
+        ));
+        // HTTPS is untouched: no legacy form, exact comparison as before.
+        let https = "https://bitbucket.org/ws/repo.git";
+        assert_eq!(legacy_bitbucket_ssh(https), None);
+        assert!(address_or_legacy_matches(
+            &mirror("m", "https://u:p@bitbucket.org/ws/repo.git"),
+            https
+        ));
+        assert!(!address_or_legacy_matches(
+            &mirror("m", "ssh://bitbucket.org/ws/repo.git"),
+            https
+        ));
+        // Both SSH host names are one forge for the report and the stale-host check.
+        assert_eq!(forge_of(&current), "bitbucket.org");
+        assert_eq!(forge_of(&old_with_user), "bitbucket.org");
+        assert_eq!(forge_of(&mirror("m", https)), "bitbucket.org");
+        assert!(same_host(&old, new));
+        assert!(same_host(&mirror("m", https), new));
+        assert!(!same_host(
+            &mirror("m", "ssh://gitlab.com/ws/repo.git"),
+            new
+        ));
+    }
     #[test]
     fn a_stale_mirror_must_sit_on_the_destinations_host() {
         let url = "ssh://git@gitlab.example/team/new.git";

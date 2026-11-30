@@ -117,8 +117,22 @@ impl Site {
     }
 }
 
+/// Bitbucket Cloud serves Git over SSH on this host (the old `bitbucket.org` refuses SSH since 2026-11).
+pub const BITBUCKET_SSH_HOST: &str = "ssh.bitbucket.org";
+
+/// The host as ownership and matching compare it: lower case, and Bitbucket's SSH host name is the same forge as
+/// `bitbucket.org` (an existing mirror may still carry either name).
+pub fn canonical_host(host: &str) -> String {
+    let host = host.to_ascii_lowercase();
+    if host == BITBUCKET_SSH_HOST {
+        "bitbucket.org".to_owned()
+    } else {
+        host
+    }
+}
+
 /// `host/path` of a Git URL or a mirror address: scheme, user information
-/// (including the masked `*****:*****@` GitLab prints) and `.git` removed.
+/// (including the masked `*****:*****@` GitLab prints) and `.git` removed. The host is canonical (`canonical_host`).
 pub fn address_of(url: &str) -> Option<String> {
     let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
     let (authority, path) = rest.split_once('/')?;
@@ -127,7 +141,7 @@ pub fn address_of(url: &str) -> Option<String> {
     if host.is_empty() || path.is_empty() {
         return None;
     }
-    Some(format!("{}/{}", host.to_ascii_lowercase(), path))
+    Some(format!("{}/{}", canonical_host(host), path))
 }
 
 /// Who may write to a receiver.

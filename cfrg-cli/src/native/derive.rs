@@ -163,7 +163,11 @@ fn uses_lfs(io: &mut dyn Transport, endpoint: &Endpoint, source: &Source) -> Res
 fn mirror_path(address: &str, host: &str) -> Option<String> {
     let rest = address.split_once("://").map_or(address, |(_, r)| r);
     let rest = rest.rsplit_once('@').map_or(rest, |(_, r)| r);
-    let rest = rest.strip_prefix(host)?;
+    // Bitbucket's SSH host is the same forge as `bitbucket.org`.
+    let rest = rest
+        .strip_prefix(cfrg::replicate::BITBUCKET_SSH_HOST)
+        .filter(|_| host == "bitbucket.org")
+        .or_else(|| rest.strip_prefix(host))?;
     let path = rest.trim_start_matches([':', '/']).trim_end_matches('/');
     let path = path.strip_suffix(".git").unwrap_or(path);
     (!path.is_empty()).then(|| path.to_string())
@@ -408,6 +412,8 @@ mod tests {
             ("https://gitlab.com/org/old.git", "gitlab.com"),
             ("git@gitlab.com:org/old.git", "gitlab.com"),
             ("ssh://git@bitbucket.org/org/old.git", "bitbucket.org"),
+            ("ssh://git@ssh.bitbucket.org/org/old.git", "bitbucket.org"),
+            ("git@ssh.bitbucket.org:org/old.git", "bitbucket.org"),
             (
                 "https://x-token-auth@bitbucket.org/org/old",
                 "bitbucket.org",

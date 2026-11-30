@@ -739,6 +739,33 @@ mod tests {
     }
 
     #[test]
+    fn bitbucket_mirrors_on_either_ssh_host_or_https_are_owned_and_never_foreign() {
+        let mirror = |address: &str| json!({"remote_name":"m","remote_address":address});
+        let repo = Placement::from_document(followers_document("").as_bytes())
+            .unwrap()
+            .repositories
+            .remove(0);
+        for address in [
+            "https://bitbucket.org/team/new.git",
+            "ssh://bitbucket.org/team/new.git",
+            "ssh://git@bitbucket.org/team/new.git",
+            "ssh://ssh.bitbucket.org/team/new.git",
+            "ssh://git@ssh.bitbucket.org/team/new.git",
+        ] {
+            assert!(owned_by(&repo, None, &mirror(address)), "{address}");
+        }
+        assert!(!owned_by(
+            &repo,
+            None,
+            &mirror("ssh://git@ssh.bitbucket.org/team/other.git")
+        ));
+        assert_eq!(
+            crate::replicate::address_of("ssh://git@ssh.bitbucket.org/a/b.git").as_deref(),
+            Some("bitbucket.org/a/b")
+        );
+    }
+
+    #[test]
     fn ssh_push_mirrors_are_for_gitlab_and_bitbucket_only() {
         let doc = |provider: &str, origin: &str| {
             format!(
