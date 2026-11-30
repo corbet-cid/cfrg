@@ -281,8 +281,16 @@ pub fn reconcile(
         } else {
             "current"
         };
+        if replace && repo.archived {
+            // Forgejo refuses a new mirror on an archived repository, and an archived repository does not change: a stale or
+            // old-host mirror on it is not repaired every night. Reported (never planned, never incomplete); its copy stays as it was.
+            let mut archived = row("archived", mirror.as_ref());
+            archived["reason"] = json!("archived: its mirror differs from the wanted one and cannot be replaced; the copy stays as it was when the repository was archived");
+            report.push(archived);
+            continue;
+        }
         if replace {
-            if !write || repo.archived {
+            if !write {
                 report.push(row("replace-planned", mirror.as_ref()));
                 incomplete = true;
                 continue;
@@ -677,6 +685,30 @@ mod tests {
             host.lines.iter().any(|l| l.starts_with("admit org/blank ")),
             "its key is still admitted"
         );
+    }
+
+    #[test]
+    fn an_archived_repository_with_a_stale_mirror_is_reported_archived_and_is_not_incomplete() {
+        let mut forge = Forge::default()
+            .repo(1, "org/moved", false, true)
+            .repo(2, "org/live", false, false);
+        forge.mirror("org/moved", "ssh://192.0.2.6/old-org/moved.git", "10m0s");
+        forge.mirror("org/live", "ssh://192.0.2.6/org/live.git", "10m0s");
+        for write in [true, false] {
+            let mut host = Host::default();
+            let mut none = NoReceiver;
+            let receiver: &mut dyn Receiver = if write { &mut host } else { &mut none };
+            let (rows, incomplete) =
+                reconcile(&copy(), &source(), &mut forge, receiver, write, None).unwrap();
+            assert!(!incomplete, "write={write}");
+            assert_eq!(rows[0]["state"], "archived");
+            assert!(rows[0]["reason"]
+                .as_str()
+                .unwrap()
+                .contains("stays as it was"));
+            assert_eq!(rows[1]["state"], "current");
+        }
+        assert!(forge.writes.is_empty(), "no mirror is replaced or created");
     }
 
     #[test]
