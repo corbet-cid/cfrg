@@ -839,6 +839,8 @@ fn execute(options: &Options) -> Result<(Vec<Value>, bool, Result<()>)> {
                             return Ok(());
                         }
                     }
+                    // The old mirror's key, when its removal after a good replacement was refused or failed: a leftover, not an error.
+                    let mut old_key_left: Option<Value> = None;
                     if mirror.is_none() && write {
                         let value = create_owned(&api, &mut io, &dest, &url)?;
                         if dest.use_ssh && dest.provider == Provider::Gitlab {
@@ -851,13 +853,15 @@ fn execute(options: &Options) -> Result<(Vec<Value>, bool, Result<()>)> {
                             )?;
                             if let Some(old) = &replaced {
                                 // The new key is enrolled: the old mirror's key is an orphan.
-                                cglb::native::forget_key(&mut io, &dest, old)?;
+                                old_key_left =
+                                    left_over(old, cglb::native::forget_key(&mut io, &dest, old))?;
                             }
                         }
                         if dest.use_ssh && dest.provider == Provider::Bitbucket {
                             cbkt::native::enroll_key(&mut io, &dest, &value, true)?;
                             if let Some(old) = &replaced {
-                                cbkt::native::forget_key(&mut io, &dest, old)?;
+                                old_key_left =
+                                    left_over(old, cbkt::native::forget_key(&mut io, &dest, old))?;
                             }
                         }
                         mirrors.push(value.clone());
@@ -879,6 +883,9 @@ fn execute(options: &Options) -> Result<(Vec<Value>, bool, Result<()>)> {
                         incomplete |= !default_branch_ready;
                         managed.push(value["remote_name"].clone());
                         let mut row = json!({"source":repo.path, "destination":dest.path, "state":"configured", "default_branch_ready":default_branch_ready, "mirror":cfgj::native::status(value)});
+                        if let Some(left) = old_key_left {
+                            row["old_key"] = left;
+                        }
                         // A configured mirror is not proof of replication: where the
                         // destination can be read cheaply, compare the refs themselves.
                         if dest.provider == Provider::Github
@@ -1048,13 +1055,16 @@ fn summary(report: &[Value]) -> Value {
         .filter_map(|r| r["source"].as_str())
         .collect();
     let errors = report.iter().filter(|r| r["state"] == "error").count();
+    let old_keys = report.iter().filter(|r| r.get("old_key").is_some()).count();
     eprintln!(
         "cfrg native: {errors} errors, {} declared exceptions ({} stale)",
         exceptions.len(),
         stale.len()
     );
-    crate::daily::emit_digest(&json!({"errors":errors, "declared":exceptions.len()}));
-    json!({"state":"summary", "errors":errors, "declared":exceptions.len(), "stale_exceptions":stale})
+    crate::daily::emit_digest(
+        &json!({"errors":errors, "declared":exceptions.len(), "old_keys_left":old_keys}),
+    );
+    json!({"state":"summary", "errors":errors, "declared":exceptions.len(), "stale_exceptions":stale, "old_keys_left":old_keys})
 }
 
 /// The Actions pass over the contributed repositories of the source forge (operating model R10, R11). Reads each one;
@@ -1635,6 +1645,30 @@ fn create_owned(
 }
 
 /// Errors that must stop the whole run: the transport's own stops (rate window, auth, server error, uncertain write).
+/// The outcome of removing a replaced mirror's old key, once the new mirror and its key are in place: the destination is
+/// current whatever happens. A removal that is refused or fails (a token without the delete scope answers 403) leaves the key for
+/// a person and is reported as `old_key` (PROPOSAL of the field), never as an error of the destination. Only an error that
+/// stops the whole run is passed on.
+fn left_over(remote_name: &str, removal: Result<()>) -> Result<Option<Value>> {
+    match removal {
+        Ok(()) => Ok(None),
+        Err(error) => {
+            let message = error.to_string();
+            if stops_the_run(&message) {
+                return Err(error);
+            }
+            let why = if message.contains(cfrg::native::http::REFUSED_MARK) {
+                "delete refused: 403".to_string()
+            } else {
+                format!("delete failed: {message}")
+            };
+            Ok(Some(
+                json!({"label": format!("cfrg:{remote_name}"), "state": format!("left ({why})")}),
+            ))
+        }
+    }
+}
+
 fn stops_the_run(message: &str) -> bool {
     message.contains("stopped without retry")
         || message.contains("Uncertain prior write")
@@ -2806,7 +2840,7 @@ mod tests {
         ];
         assert_eq!(
             summary(&report),
-            json!({"state":"summary","errors":1,"declared":2,"stale_exceptions":["o/b"]})
+            json!({"state":"summary","errors":1,"declared":2,"stale_exceptions":["o/b"],"old_keys_left":0})
         );
     }
 
@@ -2823,6 +2857,32 @@ mod tests {
         ));
         assert!(!stale_by_mirrors(&wanted(&["ws/other"]), &[ok]));
         assert!(!stale_by_mirrors(&wanted(&["ws/repo"]), &[]));
+    }
+
+    #[test]
+    fn a_refused_or_failed_old_key_removal_is_a_leftover_row_not_an_error() {
+        assert!(left_over("remote_mirror_a", Ok(())).unwrap().is_none());
+        let refused: Result<()> = Err(format!(
+            "Native API HTTP 403; {}; the run goes on",
+            cfrg::native::http::REFUSED_MARK
+        )
+        .into());
+        let left = left_over("remote_mirror_a", refused).unwrap().unwrap();
+        assert_eq!(left["label"], "cfrg:remote_mirror_a");
+        assert_eq!(left["state"], "left (delete refused: 403)");
+        let failed: Result<()> = Err("Native API HTTP 500".into());
+        assert!(left_over("x", failed).unwrap().unwrap()["state"]
+            .as_str()
+            .unwrap()
+            .starts_with("left (delete failed"));
+        // A stop of the whole run is still an error.
+        let stop: Result<()> = Err("Native API HTTP 429; stopped without retry".into());
+        assert!(left_over("x", stop).is_err());
+        let report = vec![
+            json!({"state":"configured","old_key":{"state":"left (x)"}}),
+            json!({"state":"configured"}),
+        ];
+        assert_eq!(summary(&report)["old_keys_left"], 1);
     }
 
     #[test]

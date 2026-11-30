@@ -126,7 +126,7 @@ fn absorb(into: &mut BTreeMap<String, u64>, line: &str) {
     }
 }
 
-/// The end-of-run summary: per step ok or failed, and the totals of the five counts (a step that reported none shows zeros).
+/// The end-of-run summary: per step ok or failed, and the totals of the six counts (a step that reported none shows zeros).
 pub fn summary(results: &[StepResult]) -> serde_json::Value {
     let mut steps = serde_json::Map::new();
     for r in results {
@@ -138,6 +138,7 @@ pub fn summary(results: &[StepResult]) -> serde_json::Value {
             "waiting_for_gate",
             "archived",
             "empty",
+            "old_keys_left",
         ] {
             row.insert(key.into(), json!(r.counts.get(key).copied().unwrap_or(0)));
         }
@@ -576,7 +577,7 @@ mod tests {
         let s = summary(&results);
         assert_eq!(
             s["summary"]["native"],
-            json!({"outcome":"failed","errors":3,"declared":23,"waiting_for_gate":0,"archived":1,"empty":5})
+            json!({"outcome":"failed","errors":3,"declared":23,"waiting_for_gate":0,"archived":1,"empty":5,"old_keys_left":0})
         );
         assert_eq!(s["summary"]["sweep"]["outcome"], "ok");
         assert_eq!(s["summary"]["copy"]["errors"], 0);
