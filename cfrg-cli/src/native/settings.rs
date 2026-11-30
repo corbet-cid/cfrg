@@ -61,6 +61,38 @@ fn head(io: &mut dyn Transport, target: &Target, branch: &str) -> Result<Option<
     }
 }
 
+/// The state of a copy that does not exist: waiting for the GitHub gate when the gate manages it, else a finding.
+fn absent_state(gate_manages_it: bool) -> &'static str {
+    if gate_manages_it {
+        "waiting-for-gate"
+    } else {
+        "absent"
+    }
+}
+
+/// Whether a copy in this state leaves the run incomplete. A declared hold (`held-by-declaration`) and the gate's own
+/// states (`waiting-for-gate`, `gate-paused`, `gate-kill-switch`) are not findings; the write budget is a pacing limit
+/// that still means copies are out of line, so it stays one until it has drained.
+fn is_finding(state: &str) -> bool {
+    matches!(state, "planned" | "absent" | "write-budget-spent")
+}
+
+/// What is left, in one object, for the log: only `errors` and `absent` are findings.
+fn digest(rows: &[Value]) -> Value {
+    let in_state = |states: &[&str]| {
+        rows.iter()
+            .filter(|r| r["state"].as_str().is_some_and(|s| states.contains(&s)))
+            .count()
+    };
+    json!({
+        "errors": in_state(&["error"]),
+        "absent": in_state(&["absent"]),
+        "declared": in_state(&["held-by-declaration"]),
+        "waiting_for_gate": in_state(&["waiting-for-gate", "gate-paused", "gate-kill-switch"]),
+        "write_budget_spent": in_state(&["write-budget-spent"]),
+    })
+}
+
 /// Counts for one provider and organisation.
 #[derive(Default)]
 struct Count {
@@ -241,8 +273,14 @@ pub fn run(options: &Options) -> Result<()> {
             let outcome = (|| -> Result<Value> {
                 let Some(seen) = observe(&mut io, &target)? else {
                     count.absent += 1;
+                    // A GitHub copy the gate manages (its catalogue lists it) is created by the gate under its own budgets:
+                    // it is waiting for the gate, not a failure. Any other absent copy stays an `absent` finding.
+                    let state = absent_state(
+                        provider == Provider::Github
+                            && github_copy_owned(&primary.path, dest.map(|(_, d)| d), &gate_repos),
+                    );
                     return Ok(
-                        json!({"source":primary.path, "provider":name, "destination":path, "state":"absent"}),
+                        json!({"source":primary.path, "provider":name, "destination":path, "state":state}),
                     );
                 };
                 count.copies += 1;
@@ -416,15 +454,8 @@ pub fn run(options: &Options) -> Result<()> {
             match outcome {
                 Ok(value) => {
                     let state = value["state"].as_str().unwrap_or_default();
-                    incomplete |= matches!(
-                        state,
-                        "planned"
-                            | "absent"
-                            | "write-budget-spent"
-                            | "gate-paused"
-                            | "gate-kill-switch"
-                            | "held-by-declaration"
-                    ) || value["held"].as_array().is_some_and(|h| !h.is_empty());
+                    incomplete |= is_finding(state)
+                        || value["held"].as_array().is_some_and(|h| !h.is_empty());
                     rows.push(value);
                 }
                 Err(error) => {
@@ -484,10 +515,14 @@ pub fn run(options: &Options) -> Result<()> {
         .iter()
         .map(|(provider, count)| (provider.clone(), count.to_json()))
         .collect();
+    // What is left, in one object: only `errors` and `absent` are findings. A declared hold, a copy the GitHub gate has not
+    // created yet or has paused, are waiting states that exit 0.
+    let digest = digest(&rows);
+    eprintln!("cfrg settings: {digest}");
     println!(
         "{}",
         serde_json::to_string_pretty(&json!({
-            "complete": !incomplete, "applied": write,
+            "complete": !incomplete, "applied": write, "digest": digest,
             "totals": totals, "by_organisation": summary, "copies": rows,
         }))?
     );
@@ -618,6 +653,49 @@ mod tests {
             wiki_max_pushes: 20,
             wiki_push_gap_secs: 2,
         }
+    }
+
+    #[test]
+    fn declared_holds_and_the_gates_waiting_states_are_not_findings() {
+        for waiting in [
+            "held-by-declaration",
+            "waiting-for-gate",
+            "gate-paused",
+            "gate-kill-switch",
+            "converged",
+        ] {
+            assert!(!is_finding(waiting), "{waiting}");
+        }
+        for finding in ["absent", "planned", "write-budget-spent"] {
+            assert!(is_finding(finding), "{finding}");
+        }
+        assert_eq!(absent_state(true), "waiting-for-gate");
+        assert_eq!(
+            absent_state(false),
+            "absent",
+            "a copy nobody will create stays red"
+        );
+    }
+
+    #[test]
+    fn the_digest_counts_each_waiting_kind_apart() {
+        let rows: Vec<Value> = [
+            "error",
+            "absent",
+            "absent",
+            "held-by-declaration",
+            "waiting-for-gate",
+            "gate-paused",
+            "write-budget-spent",
+            "converged",
+        ]
+        .iter()
+        .map(|s| json!({"state": s}))
+        .collect();
+        assert_eq!(
+            digest(&rows),
+            json!({"errors":1,"absent":2,"declared":1,"waiting_for_gate":2,"write_budget_spent":1})
+        );
     }
 
     #[test]
