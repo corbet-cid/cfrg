@@ -17,7 +17,7 @@ use cfrg::{
         links::{self, PublicGithub},
         owned_by,
         settings::{self, Field, Observed, Plan, Target},
-        Endpoint, Provider,
+        Destination, Endpoint, Placement, Provider, Repository,
     },
     Result,
 };
@@ -80,6 +80,20 @@ fn missing_copy_state(held: bool, primary_empty: bool, gate_manages_it: bool) ->
     } else {
         absent_state(gate_manages_it)
     }
+}
+
+/// Whether the native step reports this copy as a DECLARED EXCEPTION: a profile or hidden-name repository, or an LFS one whose
+/// copy on this forge is not declared pointers-only, never gets a copy there. The destination declared on the forge decides;
+/// with none declared the repository as a whole does.
+fn declared_exception(
+    placement: &Placement,
+    repo: Option<&Repository>,
+    dest: Option<&Destination>,
+) -> bool {
+    repo.is_some_and(|repo| match dest {
+        Some(dest) => !placement.destination_mirrorable(repo, dest) || !placement.mirrorable(repo),
+        None => !placement.mirrorable(repo),
+    })
 }
 
 /// Whether a copy in this state leaves the run incomplete. A declared hold (`held-by-declaration`), an empty primary (`empty`) and the gate's own
@@ -334,7 +348,9 @@ pub fn run(options: &Options) -> Result<()> {
                     // A missing copy that was never meant to exist is no finding: a declared hold covers it, or the
                     // primary has no commit yet (the native step reports the same repositories as `empty`).
                     // The branch is read only when no hold already answers.
-                    let empty = hold.is_none()
+                    let excepted = hold.is_some()
+                        || declared_exception(&placement, declared, dest.map(|(_, d)| d));
+                    let empty = !excepted
                         && cfgj::native::branch_head(
                             &mut io,
                             &placement.source,
@@ -344,7 +360,7 @@ pub fn run(options: &Options) -> Result<()> {
                         .inspect_err(|_| on_primary = true)?
                         .is_none();
                     let state = missing_copy_state(
-                        hold.is_some(),
+                        excepted,
                         empty,
                         // A GitHub copy the gate manages (its catalogue lists it) is created by the gate under its own
                         // budgets: it is waiting for the gate, not a failure.
@@ -800,6 +816,37 @@ mod tests {
             wiki_max_pushes: 20,
             wiki_push_gap_secs: 2,
         }
+    }
+
+    #[test]
+    fn a_profile_or_unpointered_lfs_repository_is_a_declared_exception_on_every_forge() {
+        let document = |content: &str, external: &str| {
+            format!(
+                r#"{{"schema":1,"source":{{"origin":"https://forge.example","token_env":"T"}},"external_content":{external},"repositories":[{{"path":"o/r","source_id":1,"private":false,"default_branch":"main","content":"{content}","hold":null,"destinations":[
+                {{"provider":"bitbucket","endpoint":{{"origin":"https://api.bitbucket.org","token_env":"B"}},"path":"o/r","namespace":"PUB","repository_id":null,"mirror_user":"u","password_env":"B","use_ssh":true,"interval_seconds":3600,"branch_filter":"","hold":null,"absent":false,"remote_name":null}}]}}]}}"#
+            )
+        };
+        let check = |content: &str, external: &str| {
+            let placement =
+                Placement::from_document(document(content, external).as_bytes()).unwrap();
+            let repo = &placement.repositories[0];
+            (
+                declared_exception(&placement, Some(repo), Some(&repo.destinations[0])),
+                declared_exception(&placement, Some(repo), None),
+            )
+        };
+        // A profile repository: no copy on the declared forge and none on the forges that declare nothing.
+        assert_eq!(check("profile", "{}"), (true, true));
+        // LFS without a pointers-only declaration: an exception; with it, the declared forge is a real copy.
+        assert_eq!(check("lfs", "{}"), (true, true));
+        assert_eq!(
+            check("lfs", r#"{"o/r":{"bitbucket":"pointers-only"}}"#),
+            (false, false)
+        );
+        // An ordinary repository whose copy is missing stays a finding, declared on the forge or not.
+        assert_eq!(check("native-git", "{}"), (false, false));
+        let placement = Placement::from_document(document("native-git", "{}").as_bytes()).unwrap();
+        assert!(!declared_exception(&placement, None, None));
     }
 
     #[test]
