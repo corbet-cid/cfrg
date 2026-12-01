@@ -66,6 +66,19 @@ async fn github_token(ctx: &Ctx, api: &str, repo: &str) -> Result<Option<String>
     Ok(Some(t.expose().to_owned()))
 }
 
+/// A token that cannot be had. A copy that does not exist yet (the App is installed on the owner, the repository is not there:
+/// the gate has not created it) is a wait like a missing tag: the release is sent again once the copy exists. Anything else fails.
+fn token_failure(why: &str) -> CopyResult {
+    if why.contains(cghb::relay::REPOSITORY_ABSENT) {
+        result(
+            "pending_tag",
+            "the GitHub copy does not exist yet; cfrg sends the hint again after it creates and pushes it",
+        )
+    } else {
+        result("failed", why)
+    }
+}
+
 pub async fn sync(ctx: &Ctx, primary: &mut Primary, dry: bool) -> Result<CopyResult, Stop> {
     let gh = &ctx.cfg.github;
     let repo = ctx.cfg.copy_path("github", &primary.repo);
@@ -86,7 +99,7 @@ pub async fn sync(ctx: &Ctx, primary: &mut Primary, dry: bool) -> Result<CopyRes
                 "no GitHub credential in this deployment",
             ))
         }
-        Err(why) => return Ok(result("failed", why)),
+        Err(why) => return Ok(token_failure(&why)),
     };
     let bearer = format!("Bearer {token}");
     let headers = [
@@ -467,4 +480,19 @@ async fn verify(
     );
     done.assets = Some(primary.assets.len());
     Ok(done)
+}
+
+#[cfg(test)]
+mod token_tests {
+    use super::token_failure;
+
+    #[test]
+    fn a_copy_that_does_not_exist_yet_waits_and_any_other_token_failure_fails() {
+        let absent = format!("github api: {} (404)", cghb::relay::REPOSITORY_ABSENT);
+        assert_eq!(token_failure(&absent).status, "pending_tag");
+        assert_eq!(
+            token_failure("github-app-id is not a number").status,
+            "failed"
+        );
+    }
 }
