@@ -187,11 +187,20 @@ pub fn gitlab(
         Ok(response) => response,
         Err(reason) => return blocked(from, reason),
     };
-    match response.status {
-        200 if response.body["path_with_namespace"]
+    // The body of the transfer call may still carry the old path; the project read by id is the proof.
+    let confirmed = response.status == 200
+        && (response.body["path_with_namespace"]
             .as_str()
-            .is_some_and(|p| same(p, &landing)) =>
-        {
+            .is_some_and(|p| same(p, &landing))
+            || {
+                let live = gitlab_call(io, dest, "GET", format!("/projects/{id}"), None)?;
+                live.status == 200
+                    && live.body["path_with_namespace"]
+                        .as_str()
+                        .is_some_and(|p| same(p, &landing))
+            });
+    match response.status {
+        200 if confirmed => {
             io.resolve(&format!("{}/api", dest.endpoint.origin))?;
             if renames {
                 return Ok(Transfer::Pending {

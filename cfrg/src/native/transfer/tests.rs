@@ -136,13 +136,40 @@ fn gitlab_apply_transfers_to_the_group_id_and_confirms_the_path() {
 
 #[test]
 fn gitlab_unconfirmed_transfer_is_an_error_not_a_success() {
-    let mut io = gitlab_free(Fake::new()).on(
-        "PUT",
-        "/api/v4/projects/42/transfer",
-        200,
-        json!({"path_with_namespace": "somewhere/else"}),
-    );
+    let mut io = gitlab_free(Fake::new())
+        .on(
+            "PUT",
+            "/api/v4/projects/42/transfer",
+            200,
+            json!({"path_with_namespace": "somewhere/else"}),
+        )
+        .on(
+            "GET",
+            "/api/v4/projects/42",
+            200,
+            json!({"path_with_namespace": "somewhere/else"}),
+        );
     assert!(gitlab(&mut io, &gl(), "old-group/app", true).is_err());
+}
+
+#[test]
+fn gitlab_transfer_whose_body_shows_the_old_path_is_confirmed_by_reading_the_project() {
+    let mut io = gitlab_free(Fake::new())
+        .on(
+            "PUT",
+            "/api/v4/projects/42/transfer",
+            200,
+            json!({"path_with_namespace": "old-group/app"}),
+        )
+        .on(
+            "GET",
+            "/api/v4/projects/42",
+            200,
+            json!({"path_with_namespace": "new-group/app"}),
+        );
+    let outcome = gitlab(&mut io, &gl(), "old-group/app", true).unwrap();
+    assert!(matches!(outcome, Transfer::Done { .. }), "{outcome:?}");
+    assert_eq!(io.writes(), ["PUT /api/v4/projects/42/transfer"]);
 }
 
 #[test]
