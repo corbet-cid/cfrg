@@ -1,6 +1,6 @@
 # cfrg-serve
 
-The receiver and the release upload of the cfrg bridge (Bridge design, task B5). One small process, two listeners.
+The receiver and the release upload of the cfrg bridge (Bridge design). One small process, two listeners.
 Events only: no timer, no polling, no queue of its own beyond a bounded in-memory hand-off (R30).
 
 | Listener | Route | Key | Does |

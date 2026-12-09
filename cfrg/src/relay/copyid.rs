@@ -1,4 +1,4 @@
-//! The ids of the GitHub and GitLab copies, resolved once from their paths and kept (Bridge build B3b).
+//! The ids of the GitHub and GitLab copies, resolved once from their paths and kept.
 //!
 //! The placement knows a copy's immutable repository id only when something recorded it; the relay addresses
 //! repositories by id (RF14), so it resolves a missing id from the copy's path and stores it in the relay database

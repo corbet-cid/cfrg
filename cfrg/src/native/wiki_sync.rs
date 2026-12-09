@@ -1,4 +1,4 @@
-//! The wiki push of the copies (operating model R40; Forge-router §5.9), as a library so that
+//! The wiki push of the copies (operating model R40; Bridge design §3.5), as a library so that
 //! `cfrg native --operation wiki` (all repositories) and `cfrg-serve` (one repository, when the
 //! Forgejo `wiki` system hook arrives) run the same code. The decisions are [`super::wiki`].
 //!

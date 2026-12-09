@@ -1,4 +1,4 @@
-//! The contribution flows (RL4, RL5; Bridge design §3.3; operating model R36-R39, R50-R53).
+//! The contribution flows (Bridge design §3.3; operating model R36-R39, R50-R53).
 //!
 //! A pull or merge request event on any forge is a hint (RD1). The engine reads the request, then, under the
 //! lease of its logical object and behind the same guards as the issue relay:

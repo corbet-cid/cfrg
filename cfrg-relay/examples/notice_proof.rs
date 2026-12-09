@@ -20,7 +20,7 @@ fn main() {
     let done = sync_notice(
         &mut host,
         &a[1],
-        "Throwaway contribution (B13b proof)",
+        "Throwaway contribution (proof)",
         "Relayed from a throwaway GitLab project.",
         &marker,
     );

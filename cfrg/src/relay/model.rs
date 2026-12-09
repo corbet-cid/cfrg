@@ -1,5 +1,5 @@
 //! Router object model: identifiers, hints, the configuration and the rows of the state store
-//! (Forge-router §4 and §6). Nothing here touches the network, the clock or the filesystem.
+//! (Bridge design §3.3 and §5). Nothing here touches the network, the clock or the filesystem.
 
 use crate::model::Forge;
 use serde::{Deserialize, Serialize};
@@ -11,7 +11,7 @@ use std::{
 /// Logical object or comment id: a UUID derived from the origin, so a retried creation finds its own marker.
 pub type Lid = String;
 
-/// What a logical object is. `Contribution` is part of the model; its flows are lanes RL4 and RL5.
+/// What a logical object is. `Contribution` is part of the model; its flows are in the contribution module.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Kind {
@@ -160,8 +160,8 @@ impl Default for Pacing {
 pub struct Limits {
     /// R51: new objects of one author fanned out per day; the rest is held on Forgejo.
     pub author_fanout_per_day: u64,
-    /// RF8 backstop, tuned in RL2: write passes on one logical object within an hour before the object
-    /// is frozen. The page proposed "20 writes"; one honest pass writes once per sibling and per new
+    /// RF8 backstop: write passes on one logical object within an hour before the object
+    /// is frozen. The first design proposed "20 writes"; one honest pass writes once per sibling and per new
     /// comment, so counting passes (a loop is one per cycle) keeps a busy thread from tripping it.
     pub object_write_passes_per_hour: u64,
     /// R50 cascade: logical deletions that are carried to the other copies, fleet-wide per hour.

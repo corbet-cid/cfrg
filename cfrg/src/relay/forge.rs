@@ -1,4 +1,4 @@
-//! The forge side of the relay: the narrow trait the drivers (cghb, cglb, cfgj; build task B3) implement.
+//! The forge side of the relay: the narrow trait the drivers (cghb, cglb, cfgj) implement.
 //!
 //! Like the existing bridge traits there is no generic mutation path: every write the router can make
 //! is a method here, so a policy can enumerate them and a fake can record them. Reads and writes name
@@ -71,7 +71,7 @@ pub struct Created {
     pub snap: Snap,
 }
 
-/// A pull or merge request as the contribution flow reads it (RL4, RL5). The commits are fetched from
+/// A pull or merge request as the contribution flow reads it. The commits are fetched from
 /// `fetch_url` (a clean https URL; credentials are the git host's business) at `reference`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RequestRead {
@@ -175,7 +175,7 @@ pub trait Screen {
     fn screen(&self, forge: Forge, object: &ObjectState) -> ScreenVerdict;
 }
 
-/// Fail closed: nothing is fanned out until a screen has said so. The default until the reviewer exists (RL5).
+/// Fail closed: nothing is fanned out until a screen has said so. The default.
 pub struct HoldAll;
 
 impl Screen for HoldAll {

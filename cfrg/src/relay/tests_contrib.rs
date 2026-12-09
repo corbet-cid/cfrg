@@ -1,4 +1,4 @@
-//! End-to-end tests of the contribution flows (RL4, RL5) against fake forges: every path from a request event on
+//! End-to-end tests of the contribution flows against fake forges: every path from a request event on
 //! any forge to the sibling requests, the notice, the moved heads, the comments, and the closing.
 
 use super::contrib::Contrib;

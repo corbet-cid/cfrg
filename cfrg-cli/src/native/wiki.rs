@@ -1,5 +1,5 @@
 //! `cfrg native --operation wiki`: bring the wiki of every copy that can hold it in line with
-//! the Forgejo wiki (R40; Forge-router §5.9). Without `--apply` it only reads and prints the
+//! the Forgejo wiki (R40; Bridge design §3.5). Without `--apply` it only reads and prints the
 //! plan. The work is `cfrg::native::wiki_sync`, shared with `cfrg-serve`.
 use super::Options;
 use cfrg::{

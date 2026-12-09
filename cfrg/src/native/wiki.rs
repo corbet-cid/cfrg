@@ -1,4 +1,4 @@
-//! The wiki of a copy (operating model R40; Forge-router §5.9). The wiki is written on
+//! The wiki of a copy (operating model R40; Bridge design §3.5). The wiki is written on
 //! Forgejo only. `cfrg native --operation wiki` pushes it to the copies whose forge holds a
 //! wiki for free and can receive it without a web-UI write; every other copy links to it
 //! from its description ([`super::links`]). The decisions here are pure.

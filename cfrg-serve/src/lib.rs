@@ -1,4 +1,4 @@
-//! `cfrg-serve`: the receiver and the release upload of the cfrg bridge (Bridge design, B5).
+//! `cfrg-serve`: the receiver and the release upload of the cfrg bridge (Bridge design).
 //!
 //! * [`server`]: per-forge signature verification ([`verify`]), replay protection by delivery id, a fast 2xx, then a
 //!   the relay in-process ([`relay`]) on the five fields of [`event::Dispatch`]

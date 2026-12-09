@@ -513,7 +513,7 @@ pub fn save_queue(state_dir: &Path, queue: &[Queued]) -> Result<()> {
     Ok(())
 }
 
-/// The forge router's namespace on a copy: the heads of its relay pull requests (ccid wiki "Forge-router" §4). The gate never
+/// The forge router's namespace on a copy: the heads of its relay pull requests (cfrg wiki "Bridge design" §3.3). The gate never
 /// pushes into it, never counts it and never deletes in it.
 pub const RELAY_PREFIX: &str = "refs/heads/cforge/";
 

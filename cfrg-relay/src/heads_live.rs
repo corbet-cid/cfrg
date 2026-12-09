@@ -1,4 +1,4 @@
-//! The live GitLab `HeadHost` of the pull request heads (Bridge design §3.3, build task B8).
+//! The live GitLab `HeadHost` of the pull request heads (Bridge design §3.3).
 //!
 //! Every call goes through the GitLab driver (`cglb`): the group, project, branch and merge request reads, the relay
 //! fork (the `<group>/cforge` subgroup is never created here), the cross-fork merge request (`target_project_id`) and the note and close writes. There is no other HTTP

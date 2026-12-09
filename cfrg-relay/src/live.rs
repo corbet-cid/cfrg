@@ -1,11 +1,11 @@
-//! The live forges of `cfrg relay`: the credentials, the one runtime, and the adapters of the three B3 drivers.
+//! The live forges of `cfrg relay`: the credentials, the one runtime, and the adapters of the three drivers.
 //!
 //! Credentials come ONLY from systemd credentials (`$CREDENTIALS_DIRECTORY/<name>`, names in `docs/relay.md`); there is
 //! no environment variable, no file path argument and no fallback to any personal token. A forge whose credential is
 //! missing or unreadable gets no adapter: the engine treats it as an outage (RF1), and one log line on standard error
 //! names the forge and the credential file (never a value).
 //!
-//! The drivers implement the whole `RouterForge` trait (build tasks B3 and B3b): reads, edits, deletions, the marker
+//! The drivers implement the whole `RouterForge` trait: reads, edits, deletions, the marker
 //! search and the maintainer lookup. A status stays a status: 401/403/429/402 are refusals (they hold a namespace),
 //! 5xx and transport failures are outages, other 4xx are rejections, and only a definitive 404/410 is `Gone`.
 use cfrg::{

@@ -1,4 +1,4 @@
-//! Pull request heads of the relay (Bridge design §3.3, build task B8).
+//! Pull request heads of the relay (Bridge design §3.3).
 //!
 //! An outside pull request on one copy (GitHub or GitLab) is shown on the other copy as a real request
 //! whose head the relay owns:

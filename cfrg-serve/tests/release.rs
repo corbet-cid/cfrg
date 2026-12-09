@@ -1,4 +1,4 @@
-//! The Python bridge's release-upload tests, ported case by case (the parity contract of Bridge build B5), plus the
+//! The release-upload tests, case by case, plus the
 //! contributed-project refusal (R10, R11).
 mod common;
 use common::*;

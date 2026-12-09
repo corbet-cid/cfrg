@@ -95,7 +95,7 @@ pub struct Engine<'a> {
     pub contributed: &'a Contributed,
     /// Names this writer in the lease of an object.
     pub holder: &'a str,
-    /// Heads and notices of the contribution flow (RL4, RL5); `None` = contributions are not handled.
+    /// Heads and notices of the contribution flow; `None` = contributions are not handled.
     pub contrib: Option<&'a mut super::contrib::Contrib>,
 }
 

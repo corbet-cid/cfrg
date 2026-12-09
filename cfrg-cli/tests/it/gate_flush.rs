@@ -208,7 +208,7 @@ fn held_tags_are_neither_pushed_nor_compared_while_branches_keep_flowing() {
     );
 }
 
-/// The forge router keeps relay pull request heads on the copy under `refs/heads/cforge/` (ccid wiki "Forge-router" §4): a flush
+/// The forge router keeps relay pull request heads on the copy under `refs/heads/cforge/` (cfrg wiki "Bridge design" §3.3): a flush
 /// leaves them alone, does not count them (the repository is in sync afterwards, so it is not pushed again on every flush), never
 /// pushes a primary branch of that namespace, and hints the forge bridge about each tag it brought to the copy (R45).
 #[test]

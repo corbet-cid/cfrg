@@ -59,7 +59,7 @@ fn main() {
             .create_object(
                 repo,
                 &NewObject {
-                    title: "B3b throwaway proof".into(),
+                    title: "Throwaway proof".into(),
                     body: format!("proof body\n{marker}"),
                     labels: vec!["proof".into()],
                 },
@@ -84,7 +84,7 @@ fn main() {
         f.update_object(
             &o,
             &Patch {
-                title: Some("B3b throwaway proof (edited)".into()),
+                title: Some("Throwaway proof (edited)".into()),
                 body: Some(format!("edited body\n{marker}")),
                 labels_add: ["proof2".to_string()].into(),
                 labels_remove: ["proof".to_string()].into(),

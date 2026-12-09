@@ -1,4 +1,4 @@
-//! What a copy's description must link to (operating model R40, R42; Forge-router §5.9).
+//! What a copy's description must link to (operating model R40, R42; Bridge design §3.5).
 //!
 //! A copy carries the primary's description. Where the copy's forge cannot show the issues
 //! or the wiki itself, the description also links to a forge where the same readers can see
