@@ -128,6 +128,8 @@ fn ahead_replica_and_failed_atomic_push_are_never_reported_complete() {
     f.commit("third");
     git(&f.source, &["branch", "new-branch"]);
     let hook = f.replica.join("hooks/pre-receive");
+    // a repository made without git's templates has no hooks directory
+    fs::create_dir_all(hook.parent().unwrap()).unwrap();
     fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
     fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
     let (output, report) = f.report(&["--all-refs", "--destination", "replica", "--apply"]);
@@ -268,6 +270,8 @@ fn remote_diagnostics_and_trace_configuration_cannot_leak_into_reports_or_logs()
     let f = Fixture::new();
     f.commit("first");
     let hook = f.replica.join("hooks/pre-receive");
+    // a repository made without git's templates has no hooks directory
+    fs::create_dir_all(hook.parent().unwrap()).unwrap();
     fs::write(
         &hook,
         "#!/bin/sh\necho fixture-credential-secret >&2\nexit 1\n",

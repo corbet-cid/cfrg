@@ -523,6 +523,8 @@ fn a_push_is_atomic_and_a_rejected_one_is_not_repeated_until_a_ref_changes() {
     );
     // The destination refuses one branch, as GitHub does for a protected one (GH006) or a push-protection hit.
     let hook = f.root.join("dest/o/r.git/hooks/update");
+    // a repository made without git's templates has no hooks directory
+    fs::create_dir_all(hook.parent().unwrap()).unwrap();
     fs::write(
         &hook,
         "#!/bin/sh\n[ \"$1\" = refs/heads/blocked ] && { echo 'blocked by policy' >&2; exit 1; }\nexit 0\n",
@@ -737,6 +739,8 @@ fn lfs_payloads_are_never_uploaded_unless_the_repository_declares_the_exception(
     // `git lfs install` writes a pre-push hook that uploads the payloads: a source that carries one must not make a pointers-only
     // repository upload anything (the hook here refuses the push, so a push that ran it would fail).
     let hook = source.join("hooks/pre-push");
+    // a repository made without git's templates has no hooks directory
+    fs::create_dir_all(hook.parent().unwrap()).unwrap();
     fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
     {
         use std::os::unix::fs::PermissionsExt;
