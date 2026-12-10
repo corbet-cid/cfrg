@@ -27,7 +27,7 @@ For every edge (sender to receiver) cfrg picks the most native mechanism:
 
 ## Placement
 
-One file, `lib/placement.json`. `cfrg switch` reads the whole file (or its
+One file, the placement document (`placement.json`). `cfrg switch` reads the whole file (or its
 `native` view). The fields it adds to `native`, all optional so existing
 consumers are unaffected:
 
@@ -40,14 +40,14 @@ consumers are unaffected:
   repository whose primary is not the Forgejo source (`primary-elsewhere`).
 
 The old primary comes from `--previous FILE` (the placement before the change,
-for example `git show HEAD~1:lib/placement.json`), else `--from URL`, else the
+for example `git show HEAD~1:placement.json`), else `--from URL`, else the
 source forge (nothing records the last switch; pass `--previous` after the first one).
 
 ## The switch
 
 ```sh
 # plan (default): reads only, prints the steps and the hash check
-cfrg switch --placement lib/placement.json --previous old.json --state state.json --repository owner/repo
+cfrg switch --placement placement.json --previous old.json --state state.json --repository owner/repo
 # act
 cfrg switch ... --apply
 ```

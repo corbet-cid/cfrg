@@ -13,7 +13,7 @@ use std::{fs, path::PathBuf, time::Duration};
 
 #[derive(Args)]
 pub struct Options {
-    /// The one declared placement: `lib/placement.json`, or its native view.
+    /// The one declared placement: the whole placement document, or its native view.
     #[arg(long, required_unless_present = "capabilities")]
     placement: Option<PathBuf>,
     /// Rate windows and uncertain writes (never credentials). Ownership is derived, not stored.
@@ -22,7 +22,7 @@ pub struct Options {
     /// `owner/repo` to switch.
     #[arg(long, required_unless_present = "capabilities")]
     repository: Option<String>,
-    /// The placement as it was before the change (for example `git show HEAD~1:lib/placement.json`).
+    /// The placement as it was before the change (for example the placement document of the previous commit, through `git show`).
     #[arg(long, conflicts_with = "from")]
     previous: Option<PathBuf>,
     /// Base URL of the current primary, when `--previous` is not given (default: the source forge, the primary before any switch).

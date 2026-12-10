@@ -7,7 +7,7 @@ does not run its CI, and nothing of ours is put into its repository. We keep our
 
 ## The declaration
 
-The placement document (`lib/placement.json`, the one declared placement) lists the projects in a
+The placement document (`placement.json`, the one declared placement) lists the projects in a
 `contributed` list of its `native` view, next to `repositories`:
 
 ```json

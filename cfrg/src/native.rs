@@ -41,7 +41,7 @@ pub struct Placement {
     pub derive: Option<derive::Derive>,
     /// Lowercase `owner/repo` to `provider` to `pointers-only`: the repositories (LFS) whose copy on that forge is declared to carry
     /// the pointer files only (R4, R64: the payloads stay on the primary). The same declaration the content replication reads
-    /// (infra lib/placement.json `external_content`). Without it an LFS repository is an exception that native makes no copy of.
+    /// (the placement document's top-level `external_content`). Without it an LFS repository is an exception that native makes no copy of.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub external_content: BTreeMap<String, BTreeMap<String, String>>,
     /// Lowercase Forgejo organisation to provider to the namespace that organisation has there (GitLab group, Bitbucket
@@ -341,7 +341,7 @@ pub fn plan_move<'a>(live: &str, wanted: &'a str) -> Move<'a> {
 
 impl Placement {
     /// Read the placement from either view of the one declared file: the
-    /// native view itself, or the whole `lib/placement.json` (its `native`
+    /// native view itself, or the whole placement document (its `native`
     /// object plus the top-level `default` and `primaries`).
     pub fn from_document(bytes: &[u8]) -> Result<Self> {
         let mut value: serde_json::Value = serde_json::from_slice(bytes)?;
