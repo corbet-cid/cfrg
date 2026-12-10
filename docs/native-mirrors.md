@@ -401,8 +401,14 @@ Source numeric ID, full path, primary status, visibility and default branch are
 verified before enrollment. Destination ID (when declared), path and visibility
 must match. Existing undeclared mirrors require an explicit reviewed remote-name
 claim. Logs omit remote URLs, remote errors and response bodies. A configured
-mirror is not proof of successful replication; monitor `last_update`, `has_error`
-and compare source/destination refs separately. The old Git transfer path must
+mirror is not proof of successful replication; compare source/destination refs
+separately. A push mirror whose last push failed (`has_error`) is a finding of
+the run: its row carries `finding: mirror-failing`, the run counts it as
+`failing_mirrors` and ends incomplete. Forgejo keeps the error of the latest push
+and clears it with the next push that succeeds, so the finding lasts exactly as
+long as the failure; the error text itself is on the repository's mirror
+settings in Forgejo. A repository without a commit has nothing to push and is not
+counted. The old Git transfer path must
 remain deployed until native replication is proven, then be removed in the
 deployment migration to avoid two writers.
 

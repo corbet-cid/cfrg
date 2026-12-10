@@ -12,6 +12,8 @@ All notable changes are recorded here. The format follows
   repository transfer behind the write gate, Bitbucket creates the repository in the target workspace, mirrors it, compares every
   ref and deletes the old copy only on an exact match ([native mirrors](docs/native-mirrors.md)).
 - The placement's `org_map`: the namespace a Forgejo organisation has on each provider.
+- A push mirror whose last push failed is a finding of the native step (`finding: mirror-failing`, counted as
+  `failing_mirrors` in the daily summary, the run ends incomplete) instead of reading `configured`.
 
 ## [0.2.0] - 2026-11-16
 

@@ -107,7 +107,7 @@ pub struct Step {
 /// so that the end of the log says in one line what is left.
 const DIGEST: &str = "cfrg-digest ";
 
-/// Print this step's counts for `daily` (`errors`, `declared`, `waiting_for_gate`, `archived`, `empty`; absent keys count 0).
+/// Print this step's counts for `daily` (`errors`, `declared`, `waiting_for_gate`, `archived`, `empty`, `failing_mirrors`; absent keys count 0).
 pub fn emit_digest(counts: &serde_json::Value) {
     eprintln!("{DIGEST}{counts}");
 }
@@ -168,6 +168,7 @@ pub fn summary(results: &[StepResult]) -> serde_json::Value {
             "old_keys_left",
             "stopped_by_service",
             "pending_corrections",
+            "failing_mirrors",
         ] {
             row.insert(key.into(), json!(r.counts.get(key).copied().unwrap_or(0)));
         }
@@ -672,7 +673,7 @@ mod tests {
         let s = summary(&results);
         assert_eq!(
             s["summary"]["native"],
-            json!({"outcome":"failed","errors":3,"declared":23,"waiting_for_gate":0,"archived":1,"empty":5,"old_keys_left":0,"stopped_by_service":0,"pending_corrections":0,"oldest_pending_hours":0})
+            json!({"outcome":"failed","errors":3,"declared":23,"waiting_for_gate":0,"archived":1,"empty":5,"old_keys_left":0,"stopped_by_service":0,"pending_corrections":0,"failing_mirrors":0,"oldest_pending_hours":0})
         );
         assert_eq!(s["summary"]["sweep"]["outcome"], "ok");
         assert_eq!(s["summary"]["copy"]["errors"], 0);

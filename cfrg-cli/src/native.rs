@@ -915,6 +915,8 @@ fn execute(options: &Options) -> Result<(Vec<Value>, bool, Result<()>)> {
                         if let Some(left) = old_key_left {
                             row["old_key"] = left;
                         }
+                        // A mirror whose last push failed is a finding of the night, not a pass.
+                        incomplete |= mark_failing_push(&mut row, value);
                         // A configured mirror is not proof of replication: where the
                         // destination can be read cheaply, compare the refs themselves.
                         if dest.provider == Provider::Github
@@ -1072,6 +1074,21 @@ fn stale_by_mirrors(wanted: &[String], mirrors: &[Value]) -> bool {
     })
 }
 
+/// Marks the row of a configured push mirror whose last push failed (`finding: mirror-failing`) and says whether it did.
+/// Forgejo keeps the error of the latest push on the mirror and clears it with the next push that succeeds; a repository
+/// without a commit has nothing to push and is not a failure. Without this a mirror could fail for weeks while the nightly
+/// stayed green: it reads `configured` because the mirror exists, not because it replicates.
+fn mark_failing_push(row: &mut Value, mirror: &Value) -> bool {
+    let failing = mirror["last_error"]
+        .as_str()
+        .is_some_and(|error| !error.is_empty())
+        && !copy::is_empty_error(mirror);
+    if failing {
+        row["finding"] = json!("mirror-failing");
+    }
+    failing
+}
+
 /// One row for the log: how many exceptions are declared, and which of them are stale (not red, but the list stays honest).
 fn summary(report: &[Value]) -> Value {
     let exceptions: Vec<&Value> = report
@@ -1085,15 +1102,19 @@ fn summary(report: &[Value]) -> Value {
         .collect();
     let errors = report.iter().filter(|r| r["state"] == "error").count();
     let old_keys = report.iter().filter(|r| r.get("old_key").is_some()).count();
+    let failing = report
+        .iter()
+        .filter(|r| r["finding"] == "mirror-failing")
+        .count();
     eprintln!(
-        "cfrg native: {errors} errors, {} declared exceptions ({} stale)",
+        "cfrg native: {errors} errors, {} declared exceptions ({} stale), {failing} push mirrors failing",
         exceptions.len(),
         stale.len()
     );
     crate::daily::emit_digest(
-        &json!({"errors":errors, "declared":exceptions.len(), "old_keys_left":old_keys}),
+        &json!({"errors":errors, "declared":exceptions.len(), "old_keys_left":old_keys, "failing_mirrors":failing}),
     );
-    json!({"state":"summary", "errors":errors, "declared":exceptions.len(), "stale_exceptions":stale, "old_keys_left":old_keys})
+    json!({"state":"summary", "errors":errors, "declared":exceptions.len(), "stale_exceptions":stale, "old_keys_left":old_keys, "failing_mirrors":failing})
 }
 
 /// The Actions pass over the contributed repositories of the source forge (operating model R10, R11). Reads each one;
@@ -2940,8 +2961,32 @@ mod tests {
         ];
         assert_eq!(
             summary(&report),
-            json!({"state":"summary","errors":1,"declared":2,"stale_exceptions":["o/b"],"old_keys_left":0})
+            json!({"state":"summary","errors":1,"declared":2,"stale_exceptions":["o/b"],"old_keys_left":0,"failing_mirrors":0})
         );
+    }
+
+    #[test]
+    fn a_push_mirror_whose_last_push_failed_is_a_finding_and_the_summary_counts_it() {
+        let mut row = json!({"source":"o/a","state":"configured"});
+        let failed = json!({"remote_address":"https://bitbucket.org/ws/a.git","last_error":"remote: rejected"});
+        assert!(mark_failing_push(&mut row, &failed));
+        assert_eq!(row["finding"], "mirror-failing");
+        assert_eq!(row["state"], "configured");
+
+        // A clean mirror, one that was never pushed and an empty repository are not findings.
+        let mut clean = json!({"source":"o/b","state":"configured"});
+        for ok in [
+            json!({"remote_address":"https://gitlab.com/g/b.git","last_error":""}),
+            json!({"remote_address":"https://gitlab.com/g/b.git"}),
+            json!({"remote_address":"https://gitlab.com/g/b.git","last_error":"No refs in common and none specified"}),
+        ] {
+            assert!(!mark_failing_push(&mut clean, &ok));
+        }
+        assert!(clean.get("finding").is_none());
+
+        let summary = summary(&[row, clean]);
+        assert_eq!(summary["failing_mirrors"], 1);
+        assert_eq!(summary["errors"], 0);
     }
 
     #[test]
