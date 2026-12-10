@@ -47,3 +47,19 @@ packages so that a missing hash fails the push.
 * `cfrg serve` is the older land lane: signed webhooks and a periodic sweep drive landing and mirror verification. It is one
   process per state directory; a second one refuses to start ([serve](serve.md)).
 * `cfrg daily` is one run for a scheduler to start ([configuration](configuration.md#daily-run-cfrg-daily)). cfrg ships no scheduler.
+
+## Command events
+
+Every command cfrg runs (`git`, `curl`, ...) writes one JSON event when it ends:
+`{"event":"command","executable":"git","seconds":0.42,"exit_code":0}` (`exit_code` is `null` when a signal ended the
+command). The variable `CFRG_COMMAND_EVENTS` chooses which:
+
+| Value | Events written |
+|---|---|
+| unset, `all` or any other value | one per command (the default) |
+| `failed` | only the commands that did not exit 0: a nonzero exit code, or a signal |
+
+A long-running process that runs many commands, such as the contribution bridge (`cfrg bridge`), can set `failed` to keep one line per
+successful call out of its log; a failed command still writes its event, and the operation that ran it still reports the
+error. The setting is read when a command runner is created (`cfrg/src/process.rs`, tests `command_events_setting` and
+`every_command_event_by_default_only_failures_when_asked`).

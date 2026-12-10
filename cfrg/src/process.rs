@@ -29,6 +29,7 @@ pub struct Runner {
     events_to_stderr: bool,
     suppress_stderr: bool,
     output_in_errors: bool,
+    failed_command_events_only: bool,
 }
 #[cfg(unix)]
 struct OwnedChild(Box<dyn ChildWrapper>);
@@ -38,6 +39,18 @@ impl Drop for OwnedChild {
         let _ = self.0.start_kill();
     }
 }
+/// Which subprocess events a runner writes, from `CFRG_COMMAND_EVENTS`: `failed` writes only the events of commands that did
+/// not exit 0 (a nonzero exit code, or no exit code because a signal ended the command); unset or any other value writes
+/// one event per command (the default). Read once per runner.
+fn failed_command_events_only(setting: Option<&str>) -> bool {
+    setting == Some("failed")
+}
+
+/// Whether a command event is written: always, unless only failures are asked for and the command exited 0.
+fn command_event_written(failed_only: bool, value: &serde_json::Value) -> bool {
+    !failed_only || value.get("exit_code").and_then(serde_json::Value::as_i64) != Some(0)
+}
+
 impl Runner {
     pub fn new(root: PathBuf, environment: Environment, timeout: Duration) -> Result<Self> {
         let deadline = Instant::now()
@@ -58,6 +71,9 @@ impl Runner {
             events_to_stderr: false,
             suppress_stderr: false,
             output_in_errors: false,
+            failed_command_events_only: failed_command_events_only(
+                std::env::var("CFRG_COMMAND_EVENTS").ok().as_deref(),
+            ),
         })
     }
     /// Keep machine-readable stdout separate from process timing diagnostics.
@@ -81,6 +97,9 @@ impl Runner {
     }
 
     pub(crate) fn command_event(&self, value: serde_json::Value) {
+        if !command_event_written(self.failed_command_events_only, &value) {
+            return;
+        }
         if self.events_to_stderr {
             eprintln!("{value}");
         } else {
@@ -317,5 +336,29 @@ mod tests {
         let kept = run(new().with_output_in_errors(), "echo said; exit 3");
         assert_eq!(kept, "sh failed: exit status: 3\nsaid\n");
         assert_eq!(run(new().with_output_in_errors(), "echo fine"), "fine");
+    }
+
+    #[test]
+    fn command_events_setting() {
+        assert!(!failed_command_events_only(None));
+        assert!(!failed_command_events_only(Some("all")));
+        assert!(!failed_command_events_only(Some("")));
+        assert!(failed_command_events_only(Some("failed")));
+    }
+
+    #[test]
+    fn every_command_event_by_default_only_failures_when_asked() {
+        let event = |exit: serde_json::Value| json!({"event":"command","executable":"git","seconds":0.5,"exit_code":exit});
+        let ok = event(json!(0));
+        let failed = event(json!(128));
+        let signalled = event(serde_json::Value::Null);
+        // default (all): every command, the successful ones included
+        assert!(command_event_written(false, &ok));
+        assert!(command_event_written(false, &failed));
+        assert!(command_event_written(false, &signalled));
+        // failed: a command that exited 0 is not written; a nonzero exit and a signal (no exit code) are
+        assert!(!command_event_written(true, &ok));
+        assert!(command_event_written(true, &failed));
+        assert!(command_event_written(true, &signalled));
     }
 }
