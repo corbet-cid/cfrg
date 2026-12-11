@@ -116,7 +116,9 @@ output's and the run goes on. Exit code 2 reports a failure.
 
 ## One repository
 
-`--repository OWNER/NAME` (with `--origin` and `--state-dir`) is the run for one event. The state
+`--repository OWNER/NAME` (with `--origin` and `--state-dir`) is the run for one event. A state
+directory serves one run at a time: a full run waits for the run that holds it, an event run stops
+at once (its repository is read again by the next full run). The state
 of the last full run holds the listing (without account data) and, for every repository, the blob
 id of each dependency file, next to the blobs themselves. The run asks the forge for the item of
 that repository, its tree and the blobs that changed, the organisation list and the small registry
@@ -128,10 +130,10 @@ output equals that of a full run byte for byte.
 `cfrg-serve` plans such a run for a `push` event (`/hooks/relations`, `hook_commands.relations`,
 `cfrg-serve/src/hooks/relations.rs`) when it reaches the default branch and adds, removes or
 changes one of the files the reader understands at the root of the repository, when it creates the
-branch, or when the forge cut the commit list short; and for any `repository` event except
-`deleted`. Writes by this command land in the profile repository and in wikis and never touch
-those files, so they start no further run. A deleted repository, a rename (the forge sends no event
-for the old name) and anything missed are corrected by the full run: `cfrg daily` runs the same
+branch, or when the forge cut the commit list short; and for any `repository` event
+(a deleted repository is found gone and dropped from the graph). Writes by this command land in the profile repository and in wikis and never touch
+those files, so they start no further run. A rename (the old name stays in the state) and
+anything missed are corrected by the full run: `cfrg daily` runs the same
 script without a repository as its `relations` step (`docs/configuration.md`).
 
 ## Offline
@@ -162,3 +164,5 @@ organisations. This is how the reader is checked against a snapshot without a fo
 | An event run offers only its own outputs and those written before | `relations.rs`, `an_event_run_writes_only_what_belongs_to_it_or_was_written_before` |
 | Which pushes and repository events plan a run | `cfrg-serve/src/hooks/relations.rs`, the four planner tests |
 | The daily run has a `relations` step | `cfrg-cli/src/daily.rs`, `the_relations_step_runs_the_hook_script_without_a_repository_and_derives_only_when_dry` |
+| A state directory serves one run at a time | `cfrg-cli/src/relations.rs`, `a_state_directory_serves_one_run_at_a_time` |
+| A deleted repository leaves the graph on its event | `relations.rs`, `a_repository_that_is_gone_leaves_the_graph` |

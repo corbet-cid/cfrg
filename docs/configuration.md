@@ -181,6 +181,6 @@ scheduler you provide (cron, a systemd timer, a Kubernetes CronJob); cfrg has no
 | `sweep` | `cfrg relay sweep` | the database files `host port dbname username password` |
 | `gitlab-key` | the script named by `--gitlab-key-script` (not shipped with cfrg) | `gitlab_token`, `forgejo_push` and the database files |
 | `copy` | the script named by `--copy-script` (the very one `hook_commands.copy` runs per push), without a repository: the catch-up for a missed push or new-repository event (`COPY_DRY=1` when `--dry`) | the script file (a no-op when it is not mounted) |
-| `relations` | the script named by `--relations-script` (the very one `hook_commands.relations` runs per event), without a repository: every repository is derived again, the catch-up for a missed event and for a deleted repository (`RELATIONS_DRY=1` when `--dry`) | the script file (a no-op when it is not mounted) |
+| `relations` | the script named by `--relations-script` (the very one `hook_commands.relations` runs per event), without a repository: every repository is derived again, the catch-up for a missed event, a rename and a run an event could not make (`RELATIONS_DRY=1` when `--dry`) | the script file (a no-op when it is not mounted) |
 
 The hooks `/hooks/handoff` (a published release, or a packaging tag `aur/<pkgver>-<pkgrel>` of the owner) and `/hooks/enroll` (a push to `main` that changes the root file `ccvl-downstream.json`) plan one job each: `OWNER/REPO TAG` and `OWNER/REPO AFTER`. Code and tests: `cfrg-serve/src/hooks/handoff.rs`, `enroll.rs`.

@@ -3,11 +3,11 @@
 //! Forgejo system webhook events `push` and `repository`. The job is `hook_commands.relations` with
 //! `--repository OWNER/REPO` appended; the command runs `cfrg relations --repository` (`docs/relations.md`,
 //! "One repository"), which reads that repository's tree and the blobs that changed, derives the graph from its
-//! cache and writes only the outputs whose text changed. The daily run is the catch-up for a deleted repository and
-//! for any event that was missed.
+//! cache and writes only the outputs whose text changed. The daily run is the catch-up for any event that was missed
+//! or could not run because a full run held the state.
 //!
-//! * `repository`, any action except `deleted`: created, edited (the description is part of every page that names the
-//!   repository), renamed, transferred, or its visibility changed.
+//! * `repository`, any action: created, edited (the description is part of every page that names the repository),
+//!   renamed, transferred, its visibility changed, or deleted (the run finds it gone and drops it from the graph).
 //! * `push` to the default branch that creates it, or that adds, removes or changes one of the files the reader
 //!   understands (`FileKind::ALL`, at the root). A push whose commit list was cut short by the forge cannot be judged
 //!   and counts as a change. Pushes to other branches, and to the profile repository of an organisation, plan nothing:
@@ -58,7 +58,6 @@ fn touches_dependency_files(payload: &Value) -> bool {
 
 pub fn plan(headers: &HeaderMap, payload: &Value) -> Option<Job> {
     match event(headers) {
-        "repository" if payload["action"].as_str() == Some("deleted") => return None,
         "repository" => {}
         "push" if touches_dependency_files(payload) => {}
         _ => return None,
@@ -98,15 +97,20 @@ mod tests {
     }
 
     #[test]
-    fn every_repository_change_but_a_deletion_refreshes_the_repository() {
-        for action in ["created", "edited", "transferred", "renamed", "visibility"] {
+    fn every_repository_change_refreshes_the_repository() {
+        for action in [
+            "created",
+            "edited",
+            "transferred",
+            "renamed",
+            "visibility",
+            "deleted",
+        ] {
             let p = json!({"action": action, "repository": {"full_name": "o/r"}});
             let job = plan(&h("repository"), &p).unwrap();
             assert_eq!(job.command, "relations");
             assert_eq!(job.args, ["--repository", "o/r"]);
         }
-        let gone = json!({"action": "deleted", "repository": {"full_name": "o/r"}});
-        assert!(plan(&h("repository"), &gone).is_none());
     }
 
     #[test]

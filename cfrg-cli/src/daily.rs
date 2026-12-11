@@ -9,7 +9,7 @@
 //!   releases     `cfrg-serve release-resume`: finishes the release uploads a restart cut off (the journal `release_intents`), when the serve config is there
 //!   releases     `cfrg-serve release-resume`: finishes the open release intents
 //!   copy         the git copy of every repository (the script of `/hooks/copy` without a repository): the catch-up for a missed push or new-repository event
-//!   relations    the relations of every repository (the script of `/hooks/relations` without a repository): the catch-up for a missed event and for a deleted repository
+//!   relations    the relations of every repository (the script of `/hooks/relations` without a repository): the catch-up for a missed event, a rename and a run an event could not make
 //!   gitlab-key   the GitLab key renewal (`--gitlab-key-script`), when the credentials gitlab_token and forgejo_push are there; dry: nothing is due (a connection test)
 //!
 //! `--operation resolve` of `cfrg native` prints the declared and derived rows as one placement.
@@ -60,7 +60,7 @@ pub struct Options {
     #[arg(long, default_value = "/hooks/copy.sh")]
     copy_script: PathBuf,
     /// The relations script, the very one `cfrg-serve`'s `/hooks/relations` runs per event (`hook_commands.relations`): the `relations`
-    /// step runs it WITHOUT a repository, so it derives every repository again (the catch-up for a missed event or a deleted repository).
+    /// step runs it WITHOUT a repository, so it derives every repository again (the catch-up for a missed event, a rename and a run an event could not make).
     #[arg(long, default_value = "/hooks/relations.sh")]
     relations_script: PathBuf,
     /// Writes of one `settings` run and pushes of one `wiki` run (bounded per run).

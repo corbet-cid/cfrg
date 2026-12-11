@@ -126,10 +126,15 @@ pub struct Options {
 struct State {
     dir: PathBuf,
     _scratch: Option<tempfile::TempDir>,
+    /// Held for the life of the run: one run at a time per state directory.
+    _lock: Option<fs::File>,
 }
 
 impl State {
-    fn open(dir: Option<PathBuf>) -> Result<State> {
+    /// Open (and create) the state. A kept directory is locked: a full run (`wait`) waits for the
+    /// run that holds it, an event run does not wait and stops, because the full run it would
+    /// wait for reads every repository again anyway.
+    fn open(dir: Option<PathBuf>, wait: bool) -> Result<State> {
         let (dir, scratch) = match dir {
             Some(dir) => (dir, None),
             None => {
@@ -138,9 +143,31 @@ impl State {
             }
         };
         fs::create_dir_all(dir.join("blobs"))?;
+        let lock = if scratch.is_some() {
+            None
+        } else {
+            let lock = fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(dir.join("lock"))?;
+            if wait {
+                lock.lock()?;
+            } else {
+                match lock.try_lock() {
+                    Ok(()) => {}
+                    Err(fs::TryLockError::WouldBlock) => {
+                        return Err("Another run holds the state directory; this event is left to the next full run".into())
+                    }
+                    Err(fs::TryLockError::Error(error)) => return Err(error.into()),
+                }
+            }
+            Some(lock)
+        };
         Ok(State {
             dir,
             _scratch: scratch,
+            _lock: lock,
         })
     }
 
@@ -1092,7 +1119,7 @@ fn upstream_items(
 
 /// Exit code 0 when everything was read (and written, with `--apply`), 2 when not.
 pub fn run(options: Options) -> Result<u8> {
-    let state = State::open(options.state_dir.clone())?;
+    let state = State::open(options.state_dir.clone(), options.repository.is_none())?;
     let mut drift_result = None;
     let mut upstream = None;
     let (label, derived) = if let Some(origin) = &options.origin {
@@ -1500,7 +1527,7 @@ mod tests {
     #[test]
     fn an_event_run_reads_one_repository_and_derives_the_rest_from_the_state() {
         let dir = tempfile::tempdir().unwrap();
-        let state = State::open(Some(dir.path().to_path_buf())).unwrap();
+        let state = State::open(Some(dir.path().to_path_buf()), true).unwrap();
         // the full run
         let mut forge = Forge::default();
         let items = vec![
@@ -1611,9 +1638,59 @@ mod tests {
     }
 
     #[test]
+    fn a_repository_that_is_gone_leaves_the_graph() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = State::open(Some(dir.path().to_path_buf()), true).unwrap();
+        let mut forge = Forge::default();
+        let items = vec![
+            serve(&mut forge, "lib", "[package]\nname = \"lib\"\n"),
+            serve(&mut forge, "app", USES_LIB),
+        ];
+        forge.replies.insert(
+            "/api/v1/repos/search?limit=50&page=1&sort=id&order=asc".into(),
+            json!({"data": items}),
+        );
+        forge.replies.insert(
+            "/api/v1/repos/search?limit=50&page=2&sort=id&order=asc".into(),
+            json!({"data": []}),
+        );
+        let orgs = json!([{"name": "o", "description": "Family o."}]);
+        forge
+            .replies
+            .insert("/api/v1/orgs?limit=50&page=1".into(), orgs.clone());
+        forge
+            .replies
+            .insert("/api/v1/orgs?limit=50&page=2".into(), json!([]));
+        let full = event_options(dir.path(), None);
+        {
+            let mut live = live(&mut forge, &state, &full);
+            let derived = derive(&full, &mut live).unwrap();
+            assert_eq!(derived.graph.used_by("o/lib").count(), 1);
+            live.remember(&derived.listing).unwrap();
+        }
+        // the event for the deleted repository: the forge no longer knows it
+        let mut forge = Forge::default();
+        forge
+            .replies
+            .insert("/api/v1/orgs?limit=50&page=1".into(), orgs);
+        forge
+            .replies
+            .insert("/api/v1/orgs?limit=50&page=2".into(), json!([]));
+        let event = event_options(dir.path(), Some("o/app"));
+        let mut live = live(&mut forge, &state, &event);
+        let derived = derive(&event, &mut live).unwrap();
+        live.remember(&derived.listing).unwrap();
+        assert!(!derived.graph.repositories.contains_key("o/app"));
+        assert_eq!(derived.graph.used_by("o/lib").count(), 0);
+        assert!(!fs::read_to_string(dir.path().join("trees.json"))
+            .unwrap()
+            .contains("o/app"));
+    }
+
+    #[test]
     fn an_event_run_without_an_earlier_full_run_says_so() {
         let dir = tempfile::tempdir().unwrap();
-        let state = State::open(Some(dir.path().to_path_buf())).unwrap();
+        let state = State::open(Some(dir.path().to_path_buf()), true).unwrap();
         let mut forge = Forge::default();
         let event = event_options(dir.path(), Some("o/app"));
         let mut io = Live {
@@ -1631,6 +1708,20 @@ mod tests {
         };
         let error = derive(&event, &mut io).err().unwrap().to_string();
         assert!(error.contains("run once without --repository"), "{error}");
+    }
+
+    #[test]
+    fn a_state_directory_serves_one_run_at_a_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = State::open(Some(dir.path().to_path_buf()), true).unwrap();
+        // an event run does not wait for the run that holds the state
+        let error = State::open(Some(dir.path().to_path_buf()), false)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(error.contains("holds the state directory"), "{error}");
+        drop(first);
+        assert!(State::open(Some(dir.path().to_path_buf()), false).is_ok());
     }
 
     #[test]
