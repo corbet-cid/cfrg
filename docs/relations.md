@@ -70,14 +70,14 @@ OUT/public/<owner>/index.json
 OUT/public/<owner>/profile-block.md
 OUT/public/pages/<owner>/<name>.md
 OUT/closed/...                       the same, naming closed repositories
-OUT/report.md                        counts, repositories not read, findings, drift
+OUT/report.md                        counts, repositories not read, where `--apply` would write and what it leaves alone, findings, drift
 ```
 
 | File | Content |
 |---|---|
 | `index.json` | one record per repository with CodeMeta keys: `name`, `description`, `codeRepository`, `isPartOf` (family, letter, role, purpose), `softwareRequirements`, `usedBy`, `status` (archived, empty, a release exists, month of the last change); `edges` with the files each was found in; counts |
-| `profile-block.md` | the generated block between `<!-- cfrg-relations:begin ... -->` and `<!-- cfrg-relations:end -->`, grouped by family or purpose, four names then `+N`, `+N closed`, long groups folded, reserved (empty) names in one folded table |
-| `pages/<owner>/<name>.md` | the `Relations` page of a built repository; its first line says it is generated |
+| `profile-block.md` | the generated block between `<!-- cfrg-relations:begin ... -->` and `<!-- cfrg-relations:end -->`, grouped by family or purpose, four names then `+N`, `+N closed`, long groups folded, reserved (empty) names in one folded table; the purpose groups of reserved or placeholder names and of forks and mirrors come last and are always folded |
+| `pages/<owner>/<name>.md` | the `Relations` page of a built repository; its first line says it is generated; a repository with no relation either way gets one sentence instead of two empty sections |
 
 Nothing in an output depends on the time of the run, so a second run over unchanged repositories
 produces byte-identical files. Status uses only what the forge states: archived, empty, has a
@@ -85,6 +85,22 @@ release, and the month of the last change (`--last-push day|hidden` changes the 
 
 Owners that the forge does not list as organisations (people) take part in the graph and have
 pages, but no profile and no index.
+
+## The private projection
+
+`--registry-output DIR` also writes what the names registry's readers want from the same derivation.
+Closed repositories are named in it, so it is a directory of its own and never an input of
+`--apply`.
+
+| File | Content |
+|---|---|
+| `repositories.tsv` | one row per repository: visibility, state (built, empty, archived), kind, family, letter, role, purpose, what it depends on, who uses it |
+| `edges.tsv` | one row per relation with the files that show it |
+| `families/<prefix>.md` | the letter table of a family from the forge: letter, repository, state, the registry's meaning, relations |
+| `deployers.md` | the `nix*` repositories with the repositories they take; with `--values-repo OWNER/NAME` (and `--values-path`, default `configs`) also whether the values file of their subject exists |
+
+Every file begins with a line that says it is generated. The files are complete outputs: a file the
+registry keeps by hand is never one of them, and the run never edits the registry.
 
 ## Reading cost
 
@@ -166,3 +182,6 @@ organisations. This is how the reader is checked against a snapshot without a fo
 | The daily run has a `relations` step | `cfrg-cli/src/daily.rs`, `the_relations_step_runs_the_hook_script_without_a_repository_and_derives_only_when_dry` |
 | A state directory serves one run at a time | `cfrg-cli/src/relations.rs`, `a_state_directory_serves_one_run_at_a_time` |
 | A deleted repository leaves the graph on its event | `relations.rs`, `a_repository_that_is_gone_leaves_the_graph` |
+| Reserved names and forks come last and folded | `render.rs`, `reserved_names_and_forks_come_last_and_folded` |
+| A page with no relation says so once | `render.rs`, `a_page_with_no_relation_at_all_says_so_in_one_line` |
+| The private projection names closed repositories, says it is generated, stays out of the public outputs | `cfrg/src/relations/private.rs`, the four tests; `cfrg-cli/src/relations.rs`, `the_private_projection_goes_to_its_own_directory_and_names_the_closed_repository` |

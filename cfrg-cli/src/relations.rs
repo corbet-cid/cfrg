@@ -22,7 +22,7 @@ use cfrg::{
         declared::Declared,
         gate::{Gate, Mention},
         model::{Finding, Graph, Readings, Repository},
-        read_files,
+        private, read_files,
         reader::FileKind,
         registry::{Files as RegistryFiles, Registry},
         render::{self, Audience, Context, LastPush, Rendered},
@@ -102,6 +102,17 @@ pub struct Options {
     /// `<owner>/profile-block.md` and `pages/<owner>/<name>.md`, plus `report.md`.
     #[arg(long)]
     output: Option<PathBuf>,
+    /// Also write the private projection (`docs/relations.md`: the registry's readers, closed
+    /// repositories named) to this directory. Never publish it.
+    #[arg(long)]
+    registry_output: Option<PathBuf>,
+    /// The repository (`OWNER/NAME`) that holds the private configuration: the listing of its
+    /// `--values-path` tells the deployers' table which values file exists.
+    #[arg(long, requires = "registry_output")]
+    values_repo: Option<String>,
+    /// Directory of `--values-repo` that holds the values files.
+    #[arg(long, default_value = "configs", requires = "values_repo")]
+    values_path: String,
     /// Run the registry's own drift check against this listing (needs `python3`).
     #[arg(long)]
     drift: bool,
@@ -735,6 +746,8 @@ pub struct Derived {
     pub public: Rendered,
     pub closed: Rendered,
     pub registry_files: RegistryFiles,
+    /// The private projection; empty unless `--registry-output` asked for it.
+    pub private: Vec<private::File>,
     pub listing: Vec<Value>,
     pub unread: Vec<(String, String)>,
     pub requests: usize,
@@ -894,11 +907,27 @@ fn derive(options: &Options, io: &mut dyn Files) -> Result<Derived> {
     gate.check_all(public.outputs())?;
     let mentions = gate.mentions(&graph);
     let closed = render::render(&graph, &registry, &ctx, Audience::Closed);
+    let private = if options.registry_output.is_some() {
+        let values = match &options.values_repo {
+            Some(repo) => {
+                let branch = branches
+                    .get(repo)
+                    .ok_or("The values repository is not on the forge")?;
+                io.names(repo, branch, &options.values_path)?
+                    .map(|names| names.into_iter().collect::<BTreeSet<String>>())
+            }
+            None => None,
+        };
+        private::render(&graph, &registry, &values)
+    } else {
+        Vec::new()
+    };
     Ok(Derived {
         graph,
         public,
         closed,
         registry_files,
+        private,
         listing,
         unread,
         requests: 0,
@@ -1011,6 +1040,7 @@ fn drift(origin: &str, derived: &Derived, script: &str) -> Result<(String, bool)
 
 fn report(
     derived: &Derived,
+    wanted: &dyn Fn(&str) -> bool,
     drift: Option<&(String, bool)>,
     upstream: Option<&Upstream>,
 ) -> String {
@@ -1059,6 +1089,7 @@ fn report(
             out.push_str(&format!("- {}\n", finding.text()));
         }
     }
+    out.push_str(&plan(derived, wanted));
     if let Some(upstream) = upstream {
         let r = &upstream.report;
         out.push_str(&format!(
@@ -1083,6 +1114,37 @@ fn report(
             text
         ));
     }
+    out
+}
+
+/// Where `--apply` would write, and what it leaves alone: an organisation without a usable
+/// `.github` repository is skipped (a run never creates one), a repository without a wiki or an
+/// archived one gets no page.
+fn plan(derived: &Derived, wanted: &dyn Fn(&str) -> bool) -> String {
+    let (items, skipped) = apply::items(&derived.public, &derived.graph, wanted);
+    let organisations = items
+        .iter()
+        .filter(|i| matches!(i, apply::Item::Organisation { .. }))
+        .count();
+    let pages = items.len() - organisations;
+    let mut out = format!(
+        "\nWhere `--apply` would write: {organisations} organisations (profile block and `index.json` in their `.github` repository), {pages} wiki pages.\n"
+    );
+    let mut by_reason: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for (key, why) in &skipped {
+        by_reason.entry(why.as_str()).or_default().push(key);
+    }
+    for (why, keys) in by_reason {
+        if keys.len() <= 12 {
+            out.push_str(&format!("\n- {why}, not written: {}", keys.join(", ")));
+        } else {
+            out.push_str(&format!(
+                "\n- {why}, not written: {} repositories",
+                keys.len()
+            ));
+        }
+    }
+    out.push('\n');
     out
 }
 
@@ -1227,7 +1289,12 @@ pub fn run(options: Options) -> Result<u8> {
         }
         ("the listing".to_owned(), derived)
     };
-    let summary = report(&derived, drift_result.as_ref(), upstream.as_ref());
+    let summary = report(
+        &derived,
+        &|org| wanted_org(&options, org),
+        drift_result.as_ref(),
+        upstream.as_ref(),
+    );
     let written = match &options.output {
         Some(dir) => {
             let public = write_rendered(&options, &dir.join("public"), &derived.public)?;
@@ -1237,6 +1304,11 @@ pub fn run(options: Options) -> Result<u8> {
         }
         None => None,
     };
+    if let Some(dir) = &options.registry_output {
+        for file in &derived.private {
+            put(&dir.join(&file.path), &file.text)?;
+        }
+    }
     let upstream_json = upstream.as_ref().map(|u| {
         json!({
             "written": u.report.written.len(),
@@ -1255,6 +1327,7 @@ pub fn run(options: Options) -> Result<u8> {
             "requests": derived.requests,
             "findings": derived.graph.findings.len(),
             "written": written,
+            "private": derived.private.len(),
             "upstream": upstream_json,
         })
     );
@@ -1401,6 +1474,26 @@ mod tests {
         let error = run(options).unwrap_err().to_string();
         assert!(error.contains("names a closed repository"), "{error}");
         assert!(!out.exists());
+    }
+
+    #[test]
+    fn the_private_projection_goes_to_its_own_directory_and_names_the_closed_repository() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut options = forge(dir.path(), "Closed work", "An app");
+        let out = dir.path().join("out");
+        let private = dir.path().join("private");
+        options.output = Some(out.clone());
+        options.registry_output = Some(private.clone());
+        assert_eq!(run(options).unwrap(), 0);
+        let rows = fs::read_to_string(private.join("repositories.tsv")).unwrap();
+        assert!(rows.starts_with("# generated by cfrg relations"), "{rows}");
+        assert!(rows.contains("o\thidden\tclosed\t"), "{rows}");
+        assert!(private.join("edges.tsv").is_file() && private.join("deployers.md").is_file());
+        let report = fs::read_to_string(out.join("report.md")).unwrap();
+        assert!(report.contains("Where `--apply` would write: "), "{report}");
+        // nothing of it is among the public or closed outputs
+        assert!(!out.join("public").join("repositories.tsv").exists());
+        assert!(!out.join("repositories.tsv").exists());
     }
 
     #[test]

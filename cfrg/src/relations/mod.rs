@@ -12,6 +12,7 @@
 //! | [`model`] | the graph and what the run noticed |
 //! | [`registry`] | the family, letter and purpose the names registry gives a repository |
 //! | [`render`] | `index.json` per organisation, the profile block, the `Relations` page |
+//! | [`private`] | the private projection for a names registry: closed repositories named, never published |
 //! | [`gate`] | the one place that keeps a closed repository's name out of a public output |
 //!
 //! The command is `cfrg relations` (`cfrg-cli/src/relations.rs`), the event hook is
@@ -20,6 +21,7 @@ pub mod classify;
 pub mod declared;
 pub mod gate;
 pub mod model;
+pub mod private;
 pub mod reader;
 pub mod registry;
 pub mod render;

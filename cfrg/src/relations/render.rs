@@ -81,7 +81,7 @@ fn visible(audience: Audience, repo: &Repository) -> bool {
     audience == Audience::Closed || !repo.closed
 }
 
-fn escape_cell(text: &str) -> String {
+pub(super) fn escape_cell(text: &str) -> String {
     text.split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
@@ -314,7 +314,19 @@ fn index(
 
 struct Group<'a> {
     title: String,
+    set_aside: bool,
     rows: Vec<&'a Repository>,
+}
+
+/// Rank of the groups that are set aside: after every group of built repositories, folded.
+const SET_ASIDE: u8 = 4;
+
+/// Purpose groups that hold names kept or taken, not software that is used: a reserved or
+/// placeholder name, a fork or a mirror. Matched on the start of the heading of the purpose table.
+fn is_set_aside(purpose: &str) -> bool {
+    ["Reserved", "Forks and mirrors"]
+        .iter()
+        .any(|word| purpose.starts_with(word))
 }
 
 fn group_title(registry: &Registry, org: &str, placement: &Placement) -> (u8, String) {
@@ -332,7 +344,8 @@ fn group_title(registry: &Registry, org: &str, placement: &Placement) -> (u8, St
         return (rank, family_heading(family));
     }
     if let Some(purpose) = &placement.purpose {
-        return (2, purpose.clone());
+        let rank = if is_set_aside(purpose) { SET_ASIDE } else { 2 };
+        return (rank, purpose.clone());
     }
     (3, "Other".to_owned())
 }
@@ -413,6 +426,7 @@ fn profile(
             .entry((rank, title.clone()))
             .or_insert_with(|| Group {
                 title,
+                set_aside: rank == SET_ASIDE,
                 rows: Vec::new(),
             })
             .rows
@@ -440,13 +454,18 @@ fn profile(
         rows.sort_by_key(|r| letter_key(registry, r));
         let (live, reserved): (Vec<&Repository>, Vec<&Repository>) =
             rows.into_iter().partition(|r| !r.empty);
-        let folded = live.len() > FOLD && position > 0;
+        let folded = group.set_aside || (live.len() > FOLD && position > 0);
         out.push('\n');
         if folded {
+            let count = live.len() + reserved.len();
             out.push_str(&format!(
-                "<details>\n<summary><b>{}</b> ({} repositories)</summary>\n\n",
+                "<details>\n<summary><b>{}</b> ({count} {})</summary>\n\n",
                 escape_cell(&group.title),
-                live.len() + reserved.len()
+                if count == 1 {
+                    "repository"
+                } else {
+                    "repositories"
+                }
             ));
         } else {
             out.push_str(&format!("### {}\n\n", escape_cell(&group.title)));
@@ -566,7 +585,16 @@ fn page(
     for (key, value) in facts {
         text.push_str(&format!("| {key} | {} |\n", escape_cell(&value)));
     }
-    for (title, edges, closed, empty) in [
+    let nothing = rel.depends.is_empty()
+        && rel.used.is_empty()
+        && rel.closed_depends == 0
+        && rel.closed_used == 0;
+    if nothing {
+        text.push_str(
+            "\nNo relation with our other repositories is recorded in its dependency files.\n",
+        );
+    }
+    let sections = [
         (
             "Depends on",
             &rel.depends,
@@ -579,7 +607,8 @@ fn page(
             rel.closed_used,
             "No other repository of ours takes it.",
         ),
-    ] {
+    ];
+    for (title, edges, closed, empty) in sections.into_iter().filter(|_| !nothing) {
         text.push_str(&format!("\n## {title}\n\n"));
         let other = |e: &Edge| {
             if title == "Used by" {
@@ -903,6 +932,69 @@ mod tests {
             !rendered.pages.contains_key("o/reserved"),
             "an empty repository has no page"
         );
+    }
+
+    fn lonely(names: &[&str], empty: &[&str]) -> Graph {
+        let repos: Vec<Repository> = names
+            .iter()
+            .map(|name| {
+                let mut repo = Repository::example("o", name);
+                repo.empty = empty.contains(name);
+                repo
+            })
+            .collect();
+        let fleet = Fleet::from_channel(r#"{"schema": 1, "forge_hosts": ["h.example"], "first_party": ["https://h.example/o/"]}"#).unwrap();
+        let classifier = Classifier::new(&repos, &fleet, &[]);
+        Graph::build(&repos, &BTreeMap::new(), &classifier, &Declared::default())
+    }
+
+    #[test]
+    fn a_page_with_no_relation_at_all_says_so_in_one_line() {
+        let graph = lonely(&["solo"], &[]);
+        let rendered = render(&graph, &registry(), &ctx(), Audience::Public);
+        let page = &rendered.pages["o/solo"].text;
+        assert!(
+            page.contains(
+                "No relation with our other repositories is recorded in its dependency files."
+            ),
+            "{page}"
+        );
+        assert!(
+            !page.contains("## Depends on") && !page.contains("## Used by"),
+            "{page}"
+        );
+        assert!(page.contains("A relation that no file shows is absent unless it is declared."));
+        // a page with one side still shows both sections
+        let page =
+            &render(&self::graph(), &registry(), &ctx(), Audience::Public).pages["o/ofb"].text;
+        assert!(
+            page.contains("## Depends on") && page.contains("## Used by"),
+            "{page}"
+        );
+        assert!(!page.contains("No relation with our other"), "{page}");
+    }
+
+    #[test]
+    fn reserved_names_and_forks_come_last_and_folded() {
+        let registry = Registry::parse(&Files {
+            index: String::new(),
+            families: vec![(
+                "LIBRARIES.md".to_owned(),
+                "# Libraries\n\n## Forks and mirrors\n\n- `fork` (o): a mirror\n\n## Reserved or placeholder names\n\n- `held` (o): reserved\n- `empty` (o): reserved\n\n## Tools\n\n- `tool` (o): a tool\n".to_owned(),
+            )],
+        });
+        let graph = lonely(&["fork", "held", "empty", "tool"], &["empty"]);
+        let rendered = render(&graph, &registry, &ctx(), Audience::Public);
+        let block = &rendered.organisations["o"].profile.text;
+        let tools = block.find("### Tools").expect("a built group is open");
+        let forks = block
+            .find("<summary><b>Forks and mirrors</b> (1 repository)</summary>")
+            .expect("forks are folded");
+        let reserved = block
+            .find("<summary><b>Reserved or placeholder names</b> (2 repositories)</summary>")
+            .expect("reserved names are folded");
+        assert!(tools < forks && tools < reserved, "{block}");
+        assert!(!block.contains("### Forks and mirrors") && !block.contains("### Reserved"));
     }
 
     #[test]
