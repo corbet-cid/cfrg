@@ -118,7 +118,11 @@ public outputs where the forge has a place for them:
 |---|---|---|
 | profile block | `profile/README.md` of the organisation's `.github` repository | between the markers; everything outside them is kept; a missing file is created holding only the block; markers that do not pair fail that organisation and write nothing |
 | `index.json` | `profile/index.json` of the same repository | whole file, in the same single commit as the README (`POST /repos/{owner}/{repo}/contents`) |
-| `Relations` page | the wiki of the repository (`wiki/new`, `wiki/page/Relations`) | whole page; a page whose first line is not the generator header is somebody else's and is left alone |
+| `Relations` page, only with `--pages` | the wiki of the repository (`wiki/new`, `wiki/page/Relations`) | whole page; a page whose first line is not the generator header is somebody else's and is left alone |
+
+The wiki pages are off unless `--pages` is given: each one is a write of its own repository (and a
+wiki that did not exist before), so their number grows with the forge, while the profile and
+`index.json` grow with the organisations. The organisation outputs are what a first write needs.
 
 An organisation with no `.github` repository (or an empty, closed or archived one), a repository
 whose wiki is switched off and an archived repository are reported as without a place; nothing is
@@ -129,6 +133,29 @@ Every output is compared before it is written: first with what this installation
 not written again, so a run that changes nothing makes no commit and no mirror push. A refusal of
 the transport (a rate window, an uncertain earlier write) ends the run; any other failure is that
 output's and the run goes on. Exit code 2 reports a failure.
+
+### The write budget
+
+Every write counts against the bounds the GitHub write gate keeps for pushes, because a commit
+to a repository that is mirrored becomes a push downstream. `--gate-config FILE` reads the
+`budgets` of the gate's configuration (`pushes_per_hour`, `pushes_per_day`, `org_pushes_per_hour`,
+`repo_min_gap_secs`); without a file the gate's built-in defaults apply, so the bounds are never
+looser than the gate's and are changed in one place.
+
+| Bound | Meaning |
+|---|---|
+| per organisation and hour | writes into repositories of one organisation inside any hour |
+| per hour, per day | writes of the whole run inside any hour and any day |
+| repository gap | two writes to one repository are at least this far apart |
+
+The budget is built into the apply path and applies to the first write exactly as to every later
+one. Writes are offered one organisation after the other, an organisation's profile before its
+pages, so a budget that runs out leaves every organisation with its profile before any has all
+its pages. A write that does not fit is not made and not waited for: the output stays different
+from the forge, the report counts it as left for a later run with the time at which the next
+write fits, and the next run (any event, or the daily catch-up) offers it again. A run therefore
+ends in seconds whatever the size of the change. The ledger is `writes.jsonl` in the state
+directory, append-only, one line per write, recorded before the write is made.
 
 ## One repository
 
@@ -180,6 +207,7 @@ organisations. This is how the reader is checked against a snapshot without a fo
 | An event run offers only its own outputs and those written before | `relations.rs`, `an_event_run_writes_only_what_belongs_to_it_or_was_written_before` |
 | Which pushes and repository events plan a run | `cfrg-serve/src/hooks/relations.rs`, the four planner tests |
 | The daily run has a `relations` step | `cfrg-cli/src/daily.rs`, `the_relations_step_runs_the_hook_script_without_a_repository_and_derives_only_when_dry` |
+| Writes obey the gate's bounds in every window, whatever the number of differing outputs; the rest waits for a later run | `cfrg-cli/src/relations/apply.rs`, `many_differing_outputs_reach_the_forge_over_hours_and_every_write_obeys_the_bounds`, `the_daily_bound_holds_and_the_rest_waits_for_the_next_day`, `a_repository_is_not_written_twice_inside_the_gap`, `what_was_deferred_is_never_marked_as_written`; `cfrg-cli/src/relations/pace.rs`, the three tests |
 | A state directory serves one run at a time | `cfrg-cli/src/relations.rs`, `a_state_directory_serves_one_run_at_a_time` |
 | A deleted repository leaves the graph on its event | `relations.rs`, `a_repository_that_is_gone_leaves_the_graph` |
 | Reserved names and forks come last and folded | `render.rs`, `reserved_names_and_forks_come_last_and_folded` |

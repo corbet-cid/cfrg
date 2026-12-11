@@ -11,7 +11,11 @@
 //! Every output is compared before it is written: first with what this installation wrote last (the
 //! `applied` directory of the state), then with what the forge holds now. Nothing that is already
 //! there is written again, so a run that changes nothing makes no commit and no mirror push.
-use super::{base64, text};
+use super::{
+    base64,
+    pace::{Pace, Verdict},
+    text,
+};
 use cfrg::{
     native::{
         component,
@@ -26,6 +30,7 @@ use cfrg::{
 };
 use serde_json::{json, Value};
 use std::{
+    collections::{BTreeMap, VecDeque},
     fs,
     path::{Path, PathBuf},
 };
@@ -97,16 +102,23 @@ pub struct Report {
     /// Outputs that have no place to go, with the reason.
     pub skipped: Vec<(String, String)>,
     pub failed: Vec<(String, String)>,
+    /// Outputs that differ from the forge and did not fit the write budget; the next run offers
+    /// them again. With the earliest time (Unix seconds) at which one of them fits.
+    pub deferred: Vec<String>,
+    pub next_slot: Option<u64>,
 }
 
 // ---------------------------------------------------------------------- the items
 
 /// The public outputs and where each goes. An organisation without a usable `.github` repository
-/// and a repository without a wiki are skipped with the reason, not an error.
+/// and a repository without a wiki are skipped with the reason, not an error. The `Relations` wiki
+/// pages are outputs only when `pages` asks for them: every one of them is a repository's own
+/// write, so their number grows with the forge and not with the organisations.
 pub fn items(
     rendered: &Rendered,
     graph: &Graph,
     wanted: &dyn Fn(&str) -> bool,
+    pages: bool,
 ) -> (Vec<Item>, Vec<(String, String)>) {
     let mut items = Vec::new();
     let mut skipped = Vec::new();
@@ -140,7 +152,7 @@ pub fn items(
             index: outputs.index.text.clone(),
         });
     }
-    for (id, page) in &rendered.pages {
+    for (id, page) in rendered.pages.iter().filter(|_| pages) {
         let org = id.split('/').next().unwrap_or("");
         if !wanted(org) {
             continue;
@@ -372,6 +384,20 @@ enum Done {
     Written,
     Same,
     Skipped(String),
+    /// Not within the write budget now; fits at this time.
+    Deferred(u64),
+}
+
+/// The write budget's answer for one write: record it and go, or the time it fits.
+fn permit(pace: &mut Pace, repository: &str) -> Result<Option<u64>> {
+    let org = repository.split('/').next().unwrap_or(repository);
+    match pace.verdict(org, repository) {
+        Verdict::Go => {
+            pace.record(org, repository)?;
+            Ok(None)
+        }
+        Verdict::Later(at) => Ok(Some(at)),
+    }
 }
 
 /// What of an organisation's two files differs from the forge, written as ONE commit.
@@ -381,6 +407,7 @@ fn organisation(
     author: &Author,
     (repository, branch): (&str, &str),
     (block, index): (&str, &str),
+    pace: &mut Pace,
 ) -> Result<Done> {
     if !branch_ok(branch) {
         return Ok(Done::Skipped("an unsupported branch name".to_owned()));
@@ -410,6 +437,9 @@ fn organisation(
     if files.is_empty() {
         return Ok(Done::Same);
     }
+    if let Some(at) = permit(pace, repository)? {
+        return Ok(Done::Deferred(at));
+    }
     let reply = send(
         io,
         endpoint,
@@ -427,7 +457,13 @@ fn organisation(
     Ok(Done::Written)
 }
 
-fn page(io: &mut dyn Transport, endpoint: &Endpoint, repository: &str, text: &str) -> Result<Done> {
+fn page(
+    io: &mut dyn Transport,
+    endpoint: &Endpoint,
+    repository: &str,
+    text: &str,
+    pace: &mut Pace,
+) -> Result<Done> {
     let held = held_page(io, endpoint, repository)?;
     match &held {
         Some(h) if h.text == text => return Ok(Done::Same),
@@ -438,11 +474,20 @@ fn page(io: &mut dyn Transport, endpoint: &Endpoint, repository: &str, text: &st
         }
         _ => {}
     }
+    if let Some(at) = permit(pace, repository)? {
+        return Ok(Done::Deferred(at));
+    }
     write_page(io, endpoint, repository, held.is_some(), text)?;
     Ok(Done::Written)
 }
 
-fn one(io: &mut dyn Transport, endpoint: &Endpoint, author: &Author, item: &Item) -> Result<Done> {
+fn one(
+    io: &mut dyn Transport,
+    endpoint: &Endpoint,
+    author: &Author,
+    item: &Item,
+    pace: &mut Pace,
+) -> Result<Done> {
     match item {
         Item::Organisation {
             repository,
@@ -450,23 +495,60 @@ fn one(io: &mut dyn Transport, endpoint: &Endpoint, author: &Author, item: &Item
             block,
             index,
             ..
-        } => organisation(io, endpoint, author, (repository, branch), (block, index)),
-        Item::Page { repository, text } => page(io, endpoint, repository, text),
+        } => organisation(
+            io,
+            endpoint,
+            author,
+            (repository, branch),
+            (block, index),
+            pace,
+        ),
+        Item::Page { repository, text } => page(io, endpoint, repository, text, pace),
     }
 }
 
-/// Write every output that differs from what was written last and from what the forge holds.
-/// A refusal of the transport (a rate window, an uncertain earlier write) ends the run with an
-/// error; anything else that goes wrong is that output's failure and the run goes on.
+/// The items in the order they are offered to the write budget: one organisation after the other,
+/// the organisation's own commit first, so that a budget that runs out leaves every organisation
+/// with its profile before any organisation has all its pages.
+fn interleaved(items: &[Item]) -> Vec<&Item> {
+    let mut by_org: BTreeMap<&str, VecDeque<&Item>> = BTreeMap::new();
+    for item in items {
+        let org = match item {
+            Item::Organisation { organisation, .. } => organisation.as_str(),
+            Item::Page { repository, .. } => repository.split('/').next().unwrap_or(""),
+        };
+        let queue = by_org.entry(org).or_default();
+        if matches!(item, Item::Organisation { .. }) {
+            queue.push_front(item);
+        } else {
+            queue.push_back(item);
+        }
+    }
+    let mut out = Vec::with_capacity(items.len());
+    while by_org.values().any(|q| !q.is_empty()) {
+        for queue in by_org.values_mut() {
+            if let Some(item) = queue.pop_front() {
+                out.push(item);
+            }
+        }
+    }
+    out
+}
+
+/// Write every output that differs from what was written last and from what the forge holds, as
+/// far as the write budget allows (`pace`). A refusal of the transport (a rate window, an uncertain
+/// earlier write) ends the run with an error; anything else that goes wrong is that output's
+/// failure and the run goes on.
 pub fn apply(
     io: &mut dyn Transport,
     endpoint: &Endpoint,
     applied: &Applied,
     author: &Author,
     items: &[Item],
+    pace: &mut Pace,
 ) -> Result<Report> {
     let mut report = Report::default();
-    for item in items {
+    for item in interleaved(items) {
         let kept = item.kept();
         let name = kept[0].0.clone();
         if kept
@@ -480,7 +562,7 @@ pub fn apply(
             kept.iter()
                 .try_for_each(|(key, text)| applied.put(key, text))
         };
-        match one(io, endpoint, author, item) {
+        match one(io, endpoint, author, item, pace) {
             Ok(Done::Written) => {
                 remember(applied)?;
                 report.written.push(name);
@@ -490,6 +572,10 @@ pub fn apply(
                 report.unchanged += 1;
             }
             Ok(Done::Skipped(why)) => report.skipped.push((name, why)),
+            Ok(Done::Deferred(at)) => {
+                report.next_slot = Some(report.next_slot.map_or(at, |first| first.min(at)));
+                report.deferred.push(name);
+            }
             // a refusal of the transport stops everything; a reply that is not expected fails the item
             Err(error) if error.downcast_ref::<Fatal>().is_some() => return Err(error),
             Err(error) => report.failed.push((name, error.to_string())),
@@ -556,6 +642,19 @@ mod tests {
         json!({"sha": sha, "content": encode(text.as_bytes())})
     }
 
+    /// A budget nothing can exhaust.
+    fn free() -> Pace {
+        Pace::in_memory(
+            super::super::pace::Bounds {
+                per_hour: u64::MAX,
+                per_day: u64::MAX,
+                per_org_hour: u64::MAX,
+                repository_gap: 0,
+            },
+            Box::new(|| 0),
+        )
+    }
+
     fn state() -> (tempfile::TempDir, Applied) {
         let dir = tempfile::tempdir().unwrap();
         let applied = Applied::open(dir.path());
@@ -608,7 +707,15 @@ mod tests {
         let mut forge = Fake::default();
         forge.reply(COMMIT, 201, json!({}));
         let item = organisation_item("o", &block("rows"), "{}\n");
-        let report = apply(&mut forge, &endpoint(), &applied, &author(), &[item]).unwrap();
+        let report = apply(
+            &mut forge,
+            &endpoint(),
+            &applied,
+            &author(),
+            &[item],
+            &mut free(),
+        )
+        .unwrap();
         assert_eq!(report.written, ["profile/o"]);
         let writes = forge.writes();
         assert_eq!(writes.len(), 1, "one commit, not one per file");
@@ -636,7 +743,15 @@ mod tests {
         forge.reply(INDEX, 200, file("{}\n", "def456"));
         forge.reply(COMMIT, 201, json!({}));
         let item = organisation_item("o", &block("new rows"), "{}\n");
-        apply(&mut forge, &endpoint(), &applied, &author(), &[item]).unwrap();
+        apply(
+            &mut forge,
+            &endpoint(),
+            &applied,
+            &author(),
+            &[item],
+            &mut free(),
+        )
+        .unwrap();
         let writes = forge.writes();
         let files = writes[0].2.as_ref().unwrap()["files"]
             .as_array()
@@ -664,19 +779,36 @@ mod tests {
             &applied,
             &author(),
             std::slice::from_ref(&item),
+            &mut free(),
         )
         .unwrap();
         assert_eq!((first.unchanged, first.written.len()), (1, 0));
         assert!(forge.writes().is_empty());
         let asked = forge.seen.len();
         // the second run knows it confirmed this text and asks nothing
-        let second = apply(&mut forge, &endpoint(), &applied, &author(), &[item]).unwrap();
+        let second = apply(
+            &mut forge,
+            &endpoint(),
+            &applied,
+            &author(),
+            &[item],
+            &mut free(),
+        )
+        .unwrap();
         assert_eq!(second.unchanged, 1);
         assert_eq!(forge.seen.len(), asked);
         // a changed output is asked about again
         let changed = organisation_item("o", &block("other rows"), "{}\n");
         forge.reply(COMMIT, 201, json!({}));
-        let third = apply(&mut forge, &endpoint(), &applied, &author(), &[changed]).unwrap();
+        let third = apply(
+            &mut forge,
+            &endpoint(),
+            &applied,
+            &author(),
+            &[changed],
+            &mut free(),
+        )
+        .unwrap();
         assert_eq!(third.written, ["profile/o"]);
     }
 
@@ -714,6 +846,7 @@ mod tests {
                 page_item("o/old", &generated),
                 page_item("o/hand", &generated),
             ],
+            &mut free(),
         )
         .unwrap();
         assert_eq!(report.written, ["page/o/new", "page/o/old"]);
@@ -747,6 +880,7 @@ mod tests {
                 organisation_item("p", &block("rows"), "{}\n"),
                 organisation_item("q", &block("rows"), "{}\n"),
             ],
+            &mut free(),
         )
         .unwrap();
         assert_eq!(report.failed.len(), 2);
@@ -764,7 +898,15 @@ mod tests {
         }
         let (_dir, applied) = state();
         let items = [page_item("o/a", "text"), page_item("o/b", "text")];
-        let error = apply(&mut Refuses, &endpoint(), &applied, &author(), &items).unwrap_err();
+        let error = apply(
+            &mut Refuses,
+            &endpoint(),
+            &applied,
+            &author(),
+            &items,
+            &mut free(),
+        )
+        .unwrap_err();
         assert!(error.to_string().contains("429"));
         assert!(!applied.has("page/o/a"));
     }
@@ -775,5 +917,254 @@ mod tests {
         assert!(applied.path("page/o/..").is_err());
         assert!(applied.path("page/o/ok").is_ok());
         assert!(applied.put("../x", "t").is_err());
+    }
+    // ------------------------------------------------------------------ the write budget
+
+    use super::super::pace::Bounds;
+    use std::{cell::Cell, rc::Rc};
+
+    const HOUR: u64 = 3600;
+
+    /// `orgs` organisations with a profile and `pages` pages each, every one different from the
+    /// (empty) forge.
+    fn many(orgs: &[&str], pages: usize) -> (Fake, Vec<Item>) {
+        let mut forge = Fake::default();
+        let mut items = Vec::new();
+        for org in orgs {
+            forge.reply(
+                &format!("POST /api/v1/repos/{org}/.github/contents"),
+                201,
+                Value::Null,
+            );
+            items.push(organisation_item(org, &block("x"), "{}"));
+            for n in 0..pages {
+                let repository = format!("{org}/r{n}");
+                forge.reply(
+                    &format!("POST /api/v1/repos/{repository}/wiki/new"),
+                    201,
+                    Value::Null,
+                );
+                items.push(page_item(&repository, &format!("page {repository}")));
+            }
+        }
+        (forge, items)
+    }
+
+    /// Whether the writes in the ledger obey the bounds in every window that starts at a write.
+    fn obeys(writes: &[(u64, String, String)], bounds: &Bounds) -> std::result::Result<(), String> {
+        for (at, org, repository) in writes {
+            let within = |span: u64, same: &dyn Fn(&(u64, String, String)) -> bool| {
+                writes
+                    .iter()
+                    .filter(|w| w.0 <= *at && w.0 + span > *at && same(w))
+                    .count() as u64
+            };
+            let (hour, day, org_hour) = (
+                within(HOUR, &|_| true),
+                within(24 * HOUR, &|_| true),
+                within(HOUR, &|w| &w.1 == org),
+            );
+            if hour > bounds.per_hour || day > bounds.per_day || org_hour > bounds.per_org_hour {
+                return Err(format!(
+                    "at {at}: {hour} in the hour, {org_hour} for {org} in the hour, {day} in the day"
+                ));
+            }
+            let again = writes
+                .iter()
+                .filter(|w| &w.2 == repository && w.0 < *at && w.0 + bounds.repository_gap > *at)
+                .count();
+            if again > 0 {
+                return Err(format!("{repository} written twice inside the gap"));
+            }
+        }
+        Ok(())
+    }
+
+    fn bounds() -> Bounds {
+        Bounds {
+            per_hour: 12,
+            per_day: 60,
+            per_org_hour: 6,
+            repository_gap: 600,
+        }
+    }
+
+    #[test]
+    fn many_differing_outputs_reach_the_forge_over_hours_and_every_write_obeys_the_bounds() {
+        let (mut forge, items) = many(&["a", "b", "c"], 12);
+        assert_eq!(items.len(), 39);
+        let (_dir, applied) = state();
+        let now = Rc::new(Cell::new(1_000_000));
+        let clock = Rc::clone(&now);
+        let mut pace = Pace::in_memory(bounds(), Box::new(move || clock.get()));
+        let mut per_run = Vec::new();
+        for _ in 0..10 {
+            let report = apply(
+                &mut forge,
+                &endpoint(),
+                &applied,
+                &author(),
+                &items,
+                &mut pace,
+            )
+            .unwrap();
+            per_run.push(report.written.len());
+            if report.deferred.is_empty() {
+                assert_eq!(report.next_slot, None);
+                break;
+            }
+            // the report names when one more write fits: an hour after the first of this run
+            assert_eq!(report.next_slot, Some(now.get() + HOUR));
+            now.set(now.get() + HOUR);
+        }
+        // twelve an hour, three organisations served alike, then the rest: nothing is lost
+        assert_eq!(per_run, [12, 12, 12, 3]);
+        assert_eq!(forge.writes().len(), 39);
+        obeys(&pace.writes(), &bounds()).unwrap();
+        // the first run gave every organisation its profile and the same number of pages
+        let first: Vec<_> = forge.writes().into_iter().take(12).collect();
+        for org in ["a", "b", "c"] {
+            assert!(
+                first
+                    .iter()
+                    .any(|w| w.1 == format!("/api/v1/repos/{org}/.github/contents")),
+                "{org} has its profile in the first run"
+            );
+            assert_eq!(
+                first
+                    .iter()
+                    .filter(|w| w.1.starts_with(&format!("/api/v1/repos/{org}/")))
+                    .count(),
+                4
+            );
+        }
+    }
+
+    #[test]
+    fn the_daily_bound_holds_and_the_rest_waits_for_the_next_day() {
+        let (mut forge, items) = many(&["a", "b", "c"], 12);
+        let (_dir, applied) = state();
+        let now = Rc::new(Cell::new(5_000_000));
+        let clock = Rc::clone(&now);
+        let bounds = Bounds {
+            per_day: 20,
+            ..bounds()
+        };
+        let mut pace = Pace::in_memory(bounds.clone(), Box::new(move || clock.get()));
+        let start = now.get();
+        let mut written = 0;
+        for hour in 0..4 {
+            now.set(start + hour * HOUR);
+            written += apply(
+                &mut forge,
+                &endpoint(),
+                &applied,
+                &author(),
+                &items,
+                &mut pace,
+            )
+            .unwrap()
+            .written
+            .len();
+        }
+        assert_eq!(written, 20, "four hours of twelve, but twenty in the day");
+        // the day's first write leaves the window a day after it was made
+        let report = apply(
+            &mut forge,
+            &endpoint(),
+            &applied,
+            &author(),
+            &items,
+            &mut pace,
+        )
+        .unwrap();
+        assert!(report.written.is_empty());
+        assert_eq!(report.next_slot, Some(start + 24 * HOUR));
+        now.set(start + 24 * HOUR);
+        let report = apply(
+            &mut forge,
+            &endpoint(),
+            &applied,
+            &author(),
+            &items,
+            &mut pace,
+        )
+        .unwrap();
+        assert!(!report.written.is_empty());
+        obeys(&pace.writes(), &bounds).unwrap();
+    }
+
+    #[test]
+    fn a_repository_is_not_written_twice_inside_the_gap() {
+        let (mut forge, items) = many(&["a"], 0);
+        let (_dir, applied) = state();
+        let now = Rc::new(Cell::new(100));
+        let clock = Rc::clone(&now);
+        let mut pace = Pace::in_memory(bounds(), Box::new(move || clock.get()));
+        assert_eq!(
+            apply(
+                &mut forge,
+                &endpoint(),
+                &applied,
+                &author(),
+                &items,
+                &mut pace
+            )
+            .unwrap()
+            .written,
+            ["profile/a"]
+        );
+        // the organisation's outputs change at once again
+        let changed = vec![organisation_item("a", &block("y"), "{}")];
+        now.set(300);
+        let report = apply(
+            &mut forge,
+            &endpoint(),
+            &applied,
+            &author(),
+            &changed,
+            &mut pace,
+        )
+        .unwrap();
+        assert_eq!((report.written.len(), report.deferred.len()), (0, 1));
+        assert_eq!(report.next_slot, Some(700));
+        now.set(700);
+        let report = apply(
+            &mut forge,
+            &endpoint(),
+            &applied,
+            &author(),
+            &changed,
+            &mut pace,
+        )
+        .unwrap();
+        assert_eq!(report.written, ["profile/a"]);
+    }
+
+    #[test]
+    fn what_was_deferred_is_never_marked_as_written() {
+        let (mut forge, items) = many(&["a"], 8);
+        let (dir, applied) = state();
+        let mut pace = Pace::in_memory(
+            Bounds {
+                per_org_hour: 3,
+                ..bounds()
+            },
+            Box::new(|| 10),
+        );
+        let report = apply(
+            &mut forge,
+            &endpoint(),
+            &applied,
+            &author(),
+            &items,
+            &mut pace,
+        )
+        .unwrap();
+        assert_eq!((report.written.len(), report.deferred.len()), (3, 6));
+        let kept = fs::read_dir(dir.path().join("applied"))
+            .map(|d| d.count())
+            .unwrap_or(0);
+        assert_eq!(kept, 3, "only the profile and two pages are on record");
     }
 }

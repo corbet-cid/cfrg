@@ -9,6 +9,7 @@
 //! whose text changed. `--repository` re-reads one repository and derives the rest from the state
 //! the last full run left. See `docs/relations.md`.
 mod apply;
+mod pace;
 
 use cfrg::{
     contents::{self, Query, Target},
@@ -121,10 +122,21 @@ pub struct Options {
     #[arg(long, requires_all = ["origin", "state_dir"])]
     repository: Option<String>,
     /// Write the public outputs to the forge: the profile block and `index.json` into the
-    /// organisation's `.github` repository, the `Relations` wiki page into each repository. Only
-    /// outputs that changed are written. Without it nothing is written to the forge.
+    /// organisation's `.github` repository (and, with `--pages`, the `Relations` wiki page into
+    /// each repository). Only outputs that changed are written, and only as many as the write
+    /// budget allows (`--gate-config`); the rest is written by a later run. Without it nothing is
+    /// written to the forge.
     #[arg(long, requires_all = ["origin", "state_dir", "author_name", "author_email"])]
     apply: bool,
+    /// Also write the `Relations` wiki page of each built repository (one write, and one more
+    /// wiki, per repository).
+    #[arg(long)]
+    pages: bool,
+    /// The GitHub write gate's configuration: its `budgets` are the bounds of the write budget of
+    /// `--apply` (per organisation and hour, overall per hour and day, gap per repository). Without
+    /// it the gate's built-in defaults apply.
+    #[arg(long)]
+    gate_config: Option<PathBuf>,
     /// Name of the author and committer of the commits `--apply` makes.
     #[arg(long)]
     author_name: Option<String>,
@@ -1041,6 +1053,7 @@ fn drift(origin: &str, derived: &Derived, script: &str) -> Result<(String, bool)
 fn report(
     derived: &Derived,
     wanted: &dyn Fn(&str) -> bool,
+    with_pages: bool,
     drift: Option<&(String, bool)>,
     upstream: Option<&Upstream>,
 ) -> String {
@@ -1089,16 +1102,23 @@ fn report(
             out.push_str(&format!("- {}\n", finding.text()));
         }
     }
-    out.push_str(&plan(derived, wanted));
+    out.push_str(&plan(derived, wanted, with_pages));
     if let Some(upstream) = upstream {
         let r = &upstream.report;
         out.push_str(&format!(
-            "\nUpstream: {} written, {} already there, {} without a place, {} failed.\n",
+            "\nUpstream: {} written, {} already there, {} without a place, {} failed, {} left for a later run by the write budget.\n",
             r.written.len(),
             r.unchanged,
             upstream.skipped.len() + r.skipped.len(),
-            r.failed.len()
+            r.failed.len(),
+            r.deferred.len()
         ));
+        if let Some(at) = r.next_slot {
+            out.push_str(&format!(
+                "\nThe next write fits at {} (the bounds are the gate's: `--gate-config`); every run writes what the budget allows and the rest stays different until then.\n",
+                utc(at)
+            ));
+        }
         for (key, why) in upstream.skipped.iter().chain(&r.skipped).take(40) {
             out.push_str(&format!("\n- {key}: {why}"));
         }
@@ -1120,16 +1140,25 @@ fn report(
 /// Where `--apply` would write, and what it leaves alone: an organisation without a usable
 /// `.github` repository is skipped (a run never creates one), a repository without a wiki or an
 /// archived one gets no page.
-fn plan(derived: &Derived, wanted: &dyn Fn(&str) -> bool) -> String {
-    let (items, skipped) = apply::items(&derived.public, &derived.graph, wanted);
+fn plan(derived: &Derived, wanted: &dyn Fn(&str) -> bool, with_pages: bool) -> String {
+    let (items, skipped) = apply::items(&derived.public, &derived.graph, wanted, with_pages);
     let organisations = items
         .iter()
         .filter(|i| matches!(i, apply::Item::Organisation { .. }))
         .count();
     let pages = items.len() - organisations;
     let mut out = format!(
-        "\nWhere `--apply` would write: {organisations} organisations (profile block and `index.json` in their `.github` repository), {pages} wiki pages.\n"
+        "\nWhere `--apply` would write: {organisations} organisations (profile block and `index.json` in their `.github` repository)"
     );
+    if with_pages {
+        out.push_str(&format!(", {pages} wiki pages.\n"));
+    } else {
+        let (all, _) = apply::items(&derived.public, &derived.graph, wanted, true);
+        out.push_str(&format!(
+            ". Wiki pages are off (`--pages` would add {}).\n",
+            all.len() - items.len()
+        ));
+    }
     let mut by_reason: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
     for (key, why) in &skipped {
         by_reason.entry(why.as_str()).or_default().push(key);
@@ -1148,6 +1177,28 @@ fn plan(derived: &Derived, wanted: &dyn Fn(&str) -> bool) -> String {
     out
 }
 
+/// Unix seconds as `2026-12-11 19:30 UTC`.
+fn utc(secs: u64) -> String {
+    let days = (secs / 86_400) as i64;
+    let minutes = secs % 86_400 / 60;
+    // civil date from days since 1970-01-01 (Howard Hinnant's algorithm)
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if month <= 2 { year + 1 } else { year };
+    format!(
+        "{year:04}-{month:02}-{day:02} {:02}:{:02} UTC",
+        minutes / 60,
+        minutes % 60
+    )
+}
+
 /// What a run did upstream.
 struct Upstream {
     report: apply::Report,
@@ -1162,7 +1213,8 @@ fn upstream_items(
     applied: &apply::Applied,
 ) -> (Vec<apply::Item>, Vec<(String, String)>) {
     let wanted = |org: &str| wanted_org(options, org);
-    let (mut items, skipped) = apply::items(&derived.public, &derived.graph, &wanted);
+    let (mut items, skipped) =
+        apply::items(&derived.public, &derived.graph, &wanted, options.pages);
     if let Some(repository) = &options.repository {
         let org = repository.split('/').next().unwrap_or("");
         let own = [
@@ -1199,6 +1251,25 @@ pub fn run(options: Options) -> Result<u8> {
                 .ok_or("--token-env is required with --origin")?,
         };
         endpoint.validate()?;
+        // The write budget's bounds are read before anything is asked of the forge: a missing or
+        // broken gate configuration must not cost a full read first.
+        let bounds = if options.apply {
+            let text = options
+                .gate_config
+                .as_ref()
+                .map(|path| {
+                    fs::read_to_string(path).map_err(|e| {
+                        format!(
+                            "the gate configuration {} cannot be read: {e}",
+                            path.display()
+                        )
+                    })
+                })
+                .transpose()?;
+            Some(pace::Bounds::from_gate_config(text.as_deref())?)
+        } else {
+            None
+        };
         let mut opened =
             crate::contents::open_for(Some(state.dir.join("transport")), options.apply)?;
         let mut spaced =
@@ -1261,7 +1332,15 @@ pub fn run(options: Options) -> Result<u8> {
             let applied = apply::Applied::open(&state.dir);
             let (items, skipped) = upstream_items(&options, &derived, &applied);
             let endpoint = live.endpoint.clone();
-            let report = apply::apply(&mut live.io, &endpoint, &applied, &author, &items)?;
+            let mut pace = pace::Pace::open(&state.dir, bounds.clone().ok_or("no write bounds")?)?;
+            let report = apply::apply(
+                &mut live.io,
+                &endpoint,
+                &applied,
+                &author,
+                &items,
+                &mut pace,
+            )?;
             upstream = Some(Upstream { report, skipped });
         }
         derived.requests = live.io.sent;
@@ -1292,6 +1371,7 @@ pub fn run(options: Options) -> Result<u8> {
     let summary = report(
         &derived,
         &|org| wanted_org(&options, org),
+        options.pages,
         drift_result.as_ref(),
         upstream.as_ref(),
     );
@@ -1315,6 +1395,8 @@ pub fn run(options: Options) -> Result<u8> {
             "unchanged": u.report.unchanged,
             "skipped": u.skipped.len() + u.report.skipped.len(),
             "failed": u.report.failed.len(),
+            "deferred": u.report.deferred.len(),
+            "next_slot": u.report.next_slot,
         })
     });
     println!(
@@ -1710,8 +1792,10 @@ mod tests {
                 .flat_map(|i| i.keys())
                 .collect()
         };
+        // pages are off unless asked for: this fixture has no `.github` repository, so nothing is offered
+        assert!(keys(&options(&[])).is_empty());
         // a full run offers every public output that has a place (the pages of o/lib and o/app)
-        let full = options(&[]);
+        let full = options(&["--pages"]);
         assert_eq!(keys(&full), ["page/o/app", "page/o/lib"]);
         // an event for o/app offers its own page; the page of o/lib only once it was written before
         let state_dir = state.path().to_str().unwrap().to_owned();
@@ -1722,6 +1806,7 @@ mod tests {
             "T",
             "--state-dir",
             &state_dir,
+            "--pages",
             "--repository",
             "o/app",
         ]);
