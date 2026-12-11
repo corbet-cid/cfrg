@@ -83,9 +83,15 @@ fn unsupported(capability: Capability) -> Result<u8> {
 }
 
 /// Leaves a gap after every request.
-struct Spaced<'a> {
+pub(crate) struct Spaced<'a> {
     inner: &'a mut dyn Transport,
     gap: Duration,
+}
+
+impl<'a> Spaced<'a> {
+    pub(crate) fn new(inner: &'a mut dyn Transport, gap: Duration) -> Self {
+        Self { inner, gap }
+    }
 }
 
 impl Transport for Spaced<'_> {

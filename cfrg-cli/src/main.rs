@@ -29,6 +29,7 @@ mod land;
 mod metrics;
 mod native;
 mod observe;
+mod relations;
 mod relay;
 mod release;
 mod resolve;
@@ -139,6 +140,10 @@ enum Action {
     Contents(contents::Options),
     /// Read-only facts about a repository: the head of a branch, the statuses of a commit.
     Observe(observe::Options),
+    /// Which of our repositories depend on which, read from their dependency files; prints
+    /// `index.json` per organisation, the profile block and the `Relations` page of each repository.
+    /// Reads only: nothing is written to the forge.
+    Relations(relations::Options),
     SourceRevision,
     /// Resolve declared stores for one request (pure clmr selection over
     /// bounded probes); prints response JSON or rendered git config.
@@ -560,6 +565,7 @@ fn run(action: Action) -> Result<()> {
         | Action::Bridge(_)
         | Action::Collect(_)
         | Action::Contents(_)
+        | Action::Relations(_)
         | Action::SourceRevision
         | Action::Resolve { .. }
         | Action::CredentialHelper { .. } => return Err("dispatched directly by main".into()),
@@ -683,6 +689,13 @@ fn main() -> ExitCode {
             Ok(code) => ExitCode::from(code),
             Err(error) => {
                 eprintln!("cfrg contents: {error}");
+                ExitCode::from(2)
+            }
+        },
+        Action::Relations(options) => match relations::run(options) {
+            Ok(code) => ExitCode::from(code),
+            Err(error) => {
+                eprintln!("cfrg relations: {error}");
                 ExitCode::from(2)
             }
         },

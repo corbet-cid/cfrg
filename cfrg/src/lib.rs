@@ -13,7 +13,7 @@
 //! ([`process`], Git, curl) and the paced [`access::apply_plan`] executor
 //! (stops on the first 401/403/429/402, records state) carry the side
 //! effects. The binary maps these modules to
-//! `cfrg validate/plan/decide/clone/sync/status/bridge/collect/contents/observe/access`.
+//! `cfrg validate/plan/decide/clone/sync/status/bridge/collect/contents/observe/access/relations`.
 
 #![forbid(unsafe_code)]
 
@@ -40,6 +40,7 @@ pub mod observe;
 pub mod placement;
 pub mod process;
 pub mod profile;
+pub mod relations;
 pub mod relay;
 pub mod release;
 pub mod replicate;

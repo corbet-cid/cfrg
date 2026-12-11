@@ -302,6 +302,46 @@ fn read_one(
     Ok(Outcome::Found { files })
 }
 
+/// The entries of one directory of a branch (`""` is the root, else a `/`-separated path of
+/// directory names), read page by page. `None` when the branch or the directory does not exist.
+/// The names are what a caller needs before it can ask for files whose names it does not know.
+pub fn directory(
+    source: &dyn ContentsSource,
+    io: &mut dyn Transport,
+    endpoint: &Endpoint,
+    repository: &str,
+    branch: &str,
+    path: &str,
+) -> Result<Option<Vec<Entry>>> {
+    endpoint.validate()?;
+    native::path(repository, true)?;
+    branch_name(branch)?;
+    let names: Vec<&str> = path.split('/').filter(|n| !n.is_empty()).collect();
+    if names.len() > MAX_DEPTH {
+        return Err(failure("Invalid directory path"));
+    }
+    names.iter().try_for_each(|n| file_name(n))?;
+    let fault = |f: Fault| failure(f.error);
+    let mut entries = match listing(source, io, endpoint, repository, branch).map_err(fault)? {
+        Some(entries) => entries,
+        None => return Ok(None),
+    };
+    for name in names {
+        let Some(id) = entries
+            .iter()
+            .find(|e| e.name == name && e.kind == Kind::Tree)
+            .map(|e| e.id.clone())
+        else {
+            return Ok(None);
+        };
+        entries = match listing(source, io, endpoint, repository, &id).map_err(fault)? {
+            Some(entries) => entries,
+            None => return Ok(None),
+        };
+    }
+    Ok(Some(entries))
+}
+
 /// Read every target, handing each report to `emit` as soon as it exists.
 /// Returns the number of targets that could not be read.
 pub fn read(
@@ -444,6 +484,35 @@ mod tests {
             seen: vec![],
             fail_on: None,
         }
+    }
+
+    #[test]
+    fn a_directory_is_listed_by_walking_the_trees_down_to_it() {
+        let mut forge = fake(vec![
+            (
+                "/t/o/n/main/1".into(),
+                200,
+                json!({"rows": [{"name": "docs", "id": id('d'), "kind": "tree"}, {"name": "README.md", "id": id('r')}]}),
+            ),
+            (
+                format!("/t/o/n/{}/1", id('d')),
+                200,
+                json!({"rows": [{"name": "a.md", "id": id('a')}, {"name": "sub", "id": id('s'), "kind": "tree"}]}),
+            ),
+        ]);
+        let list = |forge: &mut Fake, path: &str| {
+            directory(&Dialect, forge, &endpoint(), "o/n", "main", path).unwrap()
+        };
+        let docs = list(&mut forge, "docs").unwrap();
+        assert_eq!(
+            docs.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(),
+            ["a.md", "sub"]
+        );
+        assert_eq!(list(&mut forge, "").unwrap().len(), 2);
+        // a file is not a directory, and a name that is not there is not either
+        assert!(list(&mut forge, "README.md").is_none());
+        assert!(list(&mut forge, "nope").is_none());
+        assert!(directory(&Dialect, &mut forge, &endpoint(), "o/n", "main", "../x").is_err());
     }
 
     #[test]

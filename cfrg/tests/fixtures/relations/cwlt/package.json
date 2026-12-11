@@ -1,0 +1,21 @@
+{
+  "name": "@corbet-labs/cwlt",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "license": "LGPL-3.0-only WITH LGPL-3.0-linking-exception",
+  "exports": {
+    "./account": "./runtime/account.mjs",
+    "./extensions": "./runtime/extensions.mjs",
+    "./hashes": "./runtime/hashes.mjs",
+    "./wave-wallet": "./runtime/wave-wallet.mjs",
+    "./voucher-wallet": "./runtime/voucher-wallet.mjs"
+  },
+  "dependencies": {
+    "@corbet-labs/czkp": "git+https://git.corbet.ch/corbet-libre/czkp.git#main"
+  },
+  "peerDependencies": {
+    "@aztec/bb.js": "5.2.1",
+    "@noir-lang/noir_js": "^1.0.0-beta.26"
+  }
+}

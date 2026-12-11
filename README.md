@@ -134,7 +134,7 @@ Issues and pull requests for a driver go to that driver's repository.
 | [Configuration](docs/configuration.md) | serve, relay, placement and daily formats, credential file names |
 | [Deployment](docs/deployment.md) | Nix flake, container image, source |
 | [Security model](docs/security.md) | zero CI on copies, credentials, take-in after review |
-| Per-feature pages | [relay](docs/relay.md), [take-in](docs/take-in.md), [release upload](docs/release-upload.md), [native mirrors](docs/native-mirrors.md), [gate](docs/gate.md), [land](docs/land.md), [serve](docs/serve.md), [release](docs/release.md), [switch](docs/switch.md), [access sync](docs/access-sync.md), [collect](docs/collect.md), [contents](docs/contents.md), [observe](docs/observe.md), [native status](docs/native-status.md), [repository policy](docs/repository-policy.md), [contribution bridge](docs/pr-bridge.md), [contributed](docs/contributed.md) |
+| Per-feature pages | [relay](docs/relay.md), [take-in](docs/take-in.md), [release upload](docs/release-upload.md), [native mirrors](docs/native-mirrors.md), [gate](docs/gate.md), [land](docs/land.md), [serve](docs/serve.md), [release](docs/release.md), [switch](docs/switch.md), [access sync](docs/access-sync.md), [collect](docs/collect.md), [contents](docs/contents.md), [relations](docs/relations.md), [observe](docs/observe.md), [native status](docs/native-status.md), [repository policy](docs/repository-policy.md), [contribution bridge](docs/pr-bridge.md), [contributed](docs/contributed.md) |
 
 The library forbids unsafe code (`Cargo.toml`, `unsafe_code = "forbid"`).
 
