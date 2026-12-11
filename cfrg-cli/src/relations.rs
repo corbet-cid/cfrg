@@ -1177,7 +1177,7 @@ fn plan(derived: &Derived, wanted: &dyn Fn(&str) -> bool, with_pages: bool) -> S
     out
 }
 
-/// Unix seconds as `2026-12-11 19:30 UTC`.
+/// Unix seconds as `YYYY-MM-DD HH:MM UTC`.
 fn utc(secs: u64) -> String {
     let days = (secs / 86_400) as i64;
     let minutes = secs % 86_400 / 60;
