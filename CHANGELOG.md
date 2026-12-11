@@ -10,7 +10,10 @@ All notable changes are recorded here. The format follows
 - `cfrg relations`: which repositories of a forge use which, read from their dependency files (`flake.lock`, `flake.nix`,
   `Cargo.toml`, `Cargo.lock`, `package.json`, `go.mod`) through the contents API. It prints an `index.json` per organisation, the
   block of a profile README and a `Relations` page per repository; a repository that is not public is only ever counted in
-  public output, and a run that would name one fails before anything is written ([relations](docs/relations.md)).
+  public output, and a run that would name one fails before anything is written. `--apply` writes the public outputs (the
+  profile block and `index.json` as one commit of the organisation's `.github` repository, a `Relations` wiki page per
+  repository) and only what changed; `--repository` re-derives after one event from the state of the last run;
+  `/hooks/relations` plans that run and `cfrg daily` has a `relations` catch-up step ([relations](docs/relations.md)).
 - `cfrg::contents::directory`: the entries of one directory of a branch.
 - Adapter capability `transfer`: a namespace change of a destination is moved by `plan` (`transfer-planned`) and
   `reconcile --apply` (`transferred`) instead of being reported `rename-blocked`. GitLab uses the project transfer, GitHub the

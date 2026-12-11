@@ -21,6 +21,7 @@ pub mod gate;
 pub mod handoff;
 pub mod lockrefresh;
 pub mod place;
+pub mod relations;
 
 /// One unit of work: run `hook_commands[command]` with `args` appended.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,6 +43,7 @@ const HOOKS: &[(&str, Planner)] = &[
     (handoff::PATH, handoff::plan),
     (lockrefresh::PATH, lockrefresh::plan),
     (place::PATH, place::plan),
+    (relations::PATH, relations::plan),
 ];
 
 pub fn lookup(path: &str) -> Option<&'static str> {

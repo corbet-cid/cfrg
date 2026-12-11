@@ -117,6 +117,11 @@ pub(crate) struct Opened {
 /// window still refuses every later request. Without `state_dir` the windows
 /// live in a temporary directory that disappears with the process.
 pub(crate) fn open(state_dir: Option<PathBuf>) -> Result<Opened> {
+    open_for(state_dir, false)
+}
+
+/// As [`open`]; with `apply` the transport also carries writes (the pacing owed after a write is the same).
+pub(crate) fn open_for(state_dir: Option<PathBuf>, apply: bool) -> Result<Opened> {
     let (dir, scratch) = match state_dir {
         Some(dir) => {
             std::fs::create_dir_all(&dir)?;
@@ -127,7 +132,7 @@ pub(crate) fn open(state_dir: Option<PathBuf>) -> Result<Opened> {
             (scratch.path().to_path_buf(), Some(scratch))
         }
     };
-    let http = Http::open(&dir.join("http.json"), false)?.paced(Pacing {
+    let http = Http::open(&dir.join("http.json"), apply)?.paced(Pacing {
         read: 0,
         write: 3,
         creation: 3,

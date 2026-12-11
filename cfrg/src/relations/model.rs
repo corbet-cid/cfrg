@@ -23,6 +23,8 @@ pub struct Repository {
     pub empty: bool,
     pub fork: bool,
     pub mirror: bool,
+    /// The forge's wiki unit is switched on (the wiki itself may not exist yet).
+    pub wiki: bool,
     pub description: String,
     pub default_branch: String,
     /// Releases published (the forge's own counter).
@@ -55,6 +57,7 @@ impl Repository {
             empty: flag("empty"),
             fork: flag("fork"),
             mirror: flag("mirror"),
+            wiki: flag("has_wiki"),
             description: text("description"),
             default_branch: text("default_branch"),
             releases: item
@@ -75,6 +78,7 @@ impl Repository {
             empty: false,
             fork: false,
             mirror: false,
+            wiki: true,
             description: format!("{name} of {org}"),
             default_branch: "main".to_owned(),
             releases: 0,

@@ -1,6 +1,6 @@
 //! `cfrg daily`: the one daily run of the bridge as a scheduler runs it (a Kubernetes CronJob, a systemd timer, cron).
 //!
-//! Six steps, in this order, each ALONE: a failing step is logged and the next one still runs; the command exits non-zero when any step
+//! Eight steps, in this order, each ALONE: a failing step is logged and the next one still runs; the command exits non-zero when any step
 //! failed, so the job fails. (Renovate is not one of them: run it as its own job.) A step whose code or credential is not ready is a NO-OP that says so (and succeeds):
 //!   native       `cfrg native` drift reconcile (`--operation plan` when dry), when `forgejo-token` is there (it reads the per-credential files of the credentials directory like the relay)
 //!   settings     `cfrg native --operation settings --apply` (copy settings, bounded by `--max-writes`), behind the GitHub gate's kill switch and pause folder
@@ -9,6 +9,7 @@
 //!   releases     `cfrg-serve release-resume`: finishes the release uploads a restart cut off (the journal `release_intents`), when the serve config is there
 //!   releases     `cfrg-serve release-resume`: finishes the open release intents
 //!   copy         the git copy of every repository (the script of `/hooks/copy` without a repository): the catch-up for a missed push or new-repository event
+//!   relations    the relations of every repository (the script of `/hooks/relations` without a repository): the catch-up for a missed event and for a deleted repository
 //!   gitlab-key   the GitLab key renewal (`--gitlab-key-script`), when the credentials gitlab_token and forgejo_push are there; dry: nothing is due (a connection test)
 //!
 //! `--operation resolve` of `cfrg native` prints the declared and derived rows as one placement.
@@ -58,6 +59,10 @@ pub struct Options {
     /// WITHOUT a repository, so it covers every repository the forge lists (the catch-up for a missed event).
     #[arg(long, default_value = "/hooks/copy.sh")]
     copy_script: PathBuf,
+    /// The relations script, the very one `cfrg-serve`'s `/hooks/relations` runs per event (`hook_commands.relations`): the `relations`
+    /// step runs it WITHOUT a repository, so it derives every repository again (the catch-up for a missed event or a deleted repository).
+    #[arg(long, default_value = "/hooks/relations.sh")]
+    relations_script: PathBuf,
     /// Writes of one `settings` run and pushes of one `wiki` run (bounded per run).
     #[arg(long, default_value_t = 20)]
     max_writes: usize,
@@ -543,6 +548,23 @@ pub fn plan(options: &Options, exe: &Path) -> Vec<Step> {
             options.copy_script.display()
         ))
     };
+    // relations: the hook's own script, no repository argument = all of them. Dry: the script is told to derive only (`RELATIONS_DRY=1`).
+    let relations = if options.relations_script.is_file() {
+        let mut env = BTreeMap::new();
+        if dry {
+            env.insert("RELATIONS_DRY".into(), "1".into());
+        }
+        Action::Command {
+            program: "/bin/sh".into(),
+            args: vec![options.relations_script.display().to_string()],
+            env,
+        }
+    } else {
+        Action::Noop(format!(
+            "the relations script {} is not mounted",
+            options.relations_script.display()
+        ))
+    };
     vec![
         Step {
             name: "native",
@@ -567,6 +589,10 @@ pub fn plan(options: &Options, exe: &Path) -> Vec<Step> {
         Step {
             name: "gitlab-key",
             action: gitlab_key,
+        },
+        Step {
+            name: "relations",
+            action: relations,
         },
         Step {
             name: "copy",
@@ -748,6 +774,7 @@ mod tests {
             gate_catalog: "/nonexistent-gate-config.json".into(),
             serve_config: "/nonexistent-serve-config.json".into(),
             copy_script: "/nonexistent-copy.sh".into(),
+            relations_script: "/nonexistent-relations.sh".into(),
             max_writes: 20,
             metrics_file: None,
             lag_dir: None,
@@ -802,6 +829,7 @@ mod tests {
                 "sweep",
                 "releases",
                 "gitlab-key",
+                "relations",
                 "copy"
             ]
         );
@@ -921,6 +949,7 @@ mod tests {
                 "sweep",
                 "releases",
                 "gitlab-key",
+                "relations",
                 "copy"
             ]
         );
@@ -1048,6 +1077,32 @@ mod tests {
             dir.path().display().to_string()
         );
         assert!(env.values().all(|v| !v.contains("password")));
+    }
+
+    #[test]
+    fn the_relations_step_runs_the_hook_script_without_a_repository_and_derives_only_when_dry() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("relations.sh");
+        fs::write(&script, "#!/bin/sh\n").unwrap();
+        for dry in [false, true] {
+            let mut o = options(dir.path(), dry);
+            o.relations_script = script.clone();
+            let steps = plan(&o, Path::new("/bin/cfrg"));
+            let step = steps.iter().find(|s| s.name == "relations").unwrap();
+            let Action::Command { program, args, env } = &step.action else {
+                panic!("relations must run")
+            };
+            assert_eq!(program, Path::new("/bin/sh"));
+            assert_eq!(args, &[script.display().to_string()], "all repositories");
+            assert_eq!(
+                env.get("RELATIONS_DRY").map(String::as_str),
+                dry.then_some("1")
+            );
+        }
+        // without the script the step says so and succeeds
+        let steps = plan(&options(dir.path(), false), Path::new("/bin/cfrg"));
+        let step = steps.iter().find(|s| s.name == "relations").unwrap();
+        assert!(matches!(step.action, Action::Noop(_)));
     }
 
     #[test]

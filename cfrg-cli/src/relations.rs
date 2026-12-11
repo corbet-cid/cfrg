@@ -2,10 +2,14 @@
 //! the forge holds, and print the result as `index.json` per organisation, the profile block and
 //! the `Relations` page of each repository.
 //!
-//! Reads only. The forge is read through the contents API (one tree request per repository, file
-//! bytes by blob id), never by clone; the bytes are kept in the state directory under their blob
-//! id, so a second run asks the forge for trees and for blobs that changed, nothing else. Nothing
-//! is written to the forge: outputs go to `--output`. See `docs/relations.md`.
+//! The forge is read through the contents API (one tree request per repository, file bytes by
+//! blob id), never by clone; the bytes are kept in the state directory under their blob id, so a
+//! second run asks the forge for trees and for blobs that changed, nothing else. Outputs go to
+//! `--output`; they reach the forge only with `--apply` (`apply.rs`), and then only the outputs
+//! whose text changed. `--repository` re-reads one repository and derives the rest from the state
+//! the last full run left. See `docs/relations.md`.
+mod apply;
+
 use cfrg::{
     contents::{self, Query, Target},
     model::Forge,
@@ -101,6 +105,20 @@ pub struct Options {
     /// Run the registry's own drift check against this listing (needs `python3`).
     #[arg(long)]
     drift: bool,
+    /// An event run: read only this repository (`OWNER/NAME`) from the forge and derive everything
+    /// else from the state of the last full run in `--state-dir`.
+    #[arg(long, requires_all = ["origin", "state_dir"])]
+    repository: Option<String>,
+    /// Write the public outputs to the forge: the profile block and `index.json` into the
+    /// organisation's `.github` repository, the `Relations` wiki page into each repository. Only
+    /// outputs that changed are written. Without it nothing is written to the forge.
+    #[arg(long, requires_all = ["origin", "state_dir", "author_name", "author_email"])]
+    apply: bool,
+    /// Name of the author and committer of the commits `--apply` makes.
+    #[arg(long)]
+    author_name: Option<String>,
+    #[arg(long)]
+    author_email: Option<String>,
 }
 
 // ------------------------------------------------------------------------ state
@@ -132,6 +150,14 @@ impl State {
 
     fn keep_blob(&self, id: &str, bytes: &[u8]) -> Result<()> {
         write_atomic(&self.dir.join("blobs").join(id), bytes)
+    }
+
+    fn load(&self, name: &str) -> Option<Value> {
+        serde_json::from_slice(&fs::read(self.dir.join(name)).ok()?).ok()
+    }
+
+    fn save(&self, name: &str, value: &Value) -> Result<()> {
+        write_atomic(&self.dir.join(name), &serde_json::to_vec(value)?)
     }
 
     fn known_blobs(&self) -> BTreeSet<String> {
@@ -232,10 +258,71 @@ trait Files {
     ) -> Result<Option<Vec<String>>>;
 }
 
+/// What the last read of a repository found: its branch and the blob id of each dependency file.
+#[derive(Debug, Clone, Default)]
+struct Tree {
+    branch: String,
+    files: BTreeMap<String, String>,
+}
+
+impl Tree {
+    fn to_json(&self) -> Value {
+        json!({"branch": self.branch, "files": self.files})
+    }
+
+    fn from_json(value: &Value) -> Option<Tree> {
+        Some(Tree {
+            branch: value["branch"].as_str()?.to_owned(),
+            files: value["files"]
+                .as_object()?
+                .iter()
+                .map(|(k, v)| Some((k.clone(), v.as_str()?.to_owned())))
+                .collect::<Option<_>>()?,
+        })
+    }
+}
+
 struct Live<'a> {
     io: Meter<'a>,
     endpoint: Endpoint,
     state: &'a State,
+    /// The dependency files of every repository read (a full run) or remembered (an event run).
+    trees: BTreeMap<String, Tree>,
+    /// An event run: the one repository that is read from the forge.
+    only: Option<String>,
+}
+
+/// The fields of a listing item that the derivation and the drift check use. The state holds this,
+/// not the owner's account data the forge sends along.
+fn slim(item: &Value) -> Value {
+    let pick = |from: &Value, keys: &[&str]| -> Value {
+        keys.iter()
+            .filter(|k| !from[**k].is_null())
+            .map(|k| ((*k).to_owned(), from[*k].clone()))
+            .collect::<serde_json::Map<_, _>>()
+            .into()
+    };
+    let mut out = pick(
+        item,
+        &[
+            "id",
+            "full_name",
+            "private",
+            "archived",
+            "empty",
+            "fork",
+            "mirror",
+            "has_wiki",
+            "description",
+            "default_branch",
+            "release_counter",
+            "updated_at",
+            "created_at",
+            "size",
+        ],
+    );
+    out["owner"] = pick(&item["owner"], &["login", "username", "description"]);
+    out
 }
 
 fn get(io: &mut dyn Transport, endpoint: &Endpoint, path: String) -> Result<Response> {
@@ -252,6 +339,24 @@ fn get(io: &mut dyn Transport, endpoint: &Endpoint, path: String) -> Result<Resp
 
 impl Files for Live<'_> {
     fn listing(&mut self) -> Result<Vec<Value>> {
+        if let Some(repository) = self.only.clone() {
+            let mut all: Vec<Value> = self
+                .state
+                .load("listing.json")
+                .and_then(|v| v.as_array().cloned())
+                .ok_or("The state holds no listing: run once without --repository first")?;
+            let reply = get(
+                &mut self.io,
+                &self.endpoint,
+                format!("/api/v1/repos/{repository}"),
+            )?;
+            all.retain(|item| item["full_name"] != repository.as_str());
+            match reply.status {
+                404 => {}
+                _ => all.push(slim(&expect(reply, &[200])?)),
+            }
+            return Ok(all);
+        }
         let mut all = Vec::new();
         let mut seen = BTreeSet::new();
         for page in 1..=200 {
@@ -317,8 +422,26 @@ impl Files for Live<'_> {
         targets: &[(String, String)],
         paths: &[String],
     ) -> Result<Vec<(String, Fetched)>> {
+        // The dependency files are remembered by blob id; other reads (the registry, the fleet
+        // data) are small and always go to the forge.
+        let dependency = paths == wanted().as_slice();
+        let mut out = Vec::new();
+        let mut live = Vec::new();
+        for target in targets {
+            let (repository, _) = target;
+            let remembered =
+                if dependency && self.only.as_ref().is_some_and(|only| only != repository) {
+                    self.trees.get(repository)
+                } else {
+                    None
+                };
+            match remembered {
+                Some(tree) => out.push((repository.clone(), self.remembered(tree, paths))),
+                None => live.push(target.clone()),
+            }
+        }
         let query = Query {
-            targets: targets
+            targets: live
                 .iter()
                 .map(|(repository, branch)| Target {
                     repository: repository.clone(),
@@ -328,8 +451,8 @@ impl Files for Live<'_> {
             paths: paths.to_vec(),
             known: self.state.known_blobs(),
         };
-        let mut out = Vec::new();
         let state = self.state;
+        let trees = &mut self.trees;
         contents::read(
             &cfgj::contents::SOURCE,
             &mut self.io,
@@ -337,10 +460,19 @@ impl Files for Live<'_> {
             &query,
             &mut |report| {
                 let fetched = match &report.outcome {
-                    contents::Outcome::Absent => Fetched::Absent,
+                    contents::Outcome::Absent => {
+                        if dependency {
+                            trees.remove(&report.repository);
+                        }
+                        Fetched::Absent
+                    }
                     contents::Outcome::Failed { error } => Fetched::Failed(error.clone()),
                     contents::Outcome::Found { files } => {
                         let mut found = BTreeMap::new();
+                        let mut tree = Tree {
+                            branch: report.branch.clone(),
+                            files: BTreeMap::new(),
+                        };
                         let mut missing = None;
                         for file in files {
                             let bytes = match &file.content {
@@ -353,6 +485,7 @@ impl Files for Live<'_> {
                             };
                             match bytes {
                                 Some(bytes) => {
+                                    tree.files.insert(file.path.clone(), file.blob.clone());
                                     found.insert(file.path.clone(), bytes);
                                 }
                                 None => missing = Some(file.path.clone()),
@@ -362,7 +495,12 @@ impl Files for Live<'_> {
                             Some(path) => Fetched::Failed(format!(
                                 "{path}: a known blob is not in the state directory"
                             )),
-                            None => Fetched::Found(found),
+                            None => {
+                                if dependency {
+                                    trees.insert(report.repository.clone(), tree);
+                                }
+                                Fetched::Found(found)
+                            }
                         }
                     }
                 };
@@ -388,6 +526,46 @@ impl Files for Live<'_> {
             directory,
         )?
         .map(|entries| entries.into_iter().map(|e| e.name).collect()))
+    }
+}
+
+impl Live<'_> {
+    /// The files a repository had when it was last read, from the blobs kept in the state.
+    fn remembered(&self, tree: &Tree, paths: &[String]) -> Fetched {
+        let mut found = BTreeMap::new();
+        for path in paths {
+            let Some(blob) = tree.files.get(path) else {
+                continue;
+            };
+            match self.state.blob(blob) {
+                Some(bytes) => {
+                    found.insert(path.clone(), bytes);
+                }
+                None => {
+                    return Fetched::Failed(format!(
+                        "{path}: a remembered blob is not in the state directory"
+                    ))
+                }
+            }
+        }
+        Fetched::Found(found)
+    }
+
+    /// Keep what the next event run builds on: the listing and the dependency files of every repository.
+    fn remember(&self, listing: &[Value]) -> Result<()> {
+        let items: Vec<Value> = listing.iter().map(slim).collect();
+        self.state.save("listing.json", &Value::Array(items))?;
+        let listed: BTreeSet<&str> = listing
+            .iter()
+            .filter_map(|i| i["full_name"].as_str())
+            .collect();
+        let trees: serde_json::Map<String, Value> = self
+            .trees
+            .iter()
+            .filter(|(repository, _)| listed.contains(repository.as_str()))
+            .map(|(repository, tree)| (repository.clone(), tree.to_json()))
+            .collect();
+        self.state.save("trees.json", &Value::Object(trees))
     }
 }
 
@@ -804,7 +982,11 @@ fn drift(origin: &str, derived: &Derived, script: &str) -> Result<(String, bool)
     Ok((report, output.status.success()))
 }
 
-fn report(derived: &Derived, drift: Option<&(String, bool)>) -> String {
+fn report(
+    derived: &Derived,
+    drift: Option<&(String, bool)>,
+    upstream: Option<&Upstream>,
+) -> String {
     let graph = &derived.graph;
     let count =
         |f: &dyn Fn(&Repository) -> bool| graph.repositories.values().filter(|r| f(r)).count();
@@ -850,6 +1032,23 @@ fn report(derived: &Derived, drift: Option<&(String, bool)>) -> String {
             out.push_str(&format!("- {}\n", finding.text()));
         }
     }
+    if let Some(upstream) = upstream {
+        let r = &upstream.report;
+        out.push_str(&format!(
+            "\nUpstream: {} written, {} already there, {} without a place, {} failed.\n",
+            r.written.len(),
+            r.unchanged,
+            upstream.skipped.len() + r.skipped.len(),
+            r.failed.len()
+        ));
+        for (key, why) in upstream.skipped.iter().chain(&r.skipped).take(40) {
+            out.push_str(&format!("\n- {key}: {why}"));
+        }
+        for (key, why) in &r.failed {
+            out.push_str(&format!("\n- failed {key}: {why}"));
+        }
+        out.push('\n');
+    }
     if let Some((text, clean)) = drift {
         out.push_str(&format!(
             "\nRegistry drift ({}):\n\n```\n{}```\n",
@@ -860,13 +1059,48 @@ fn report(derived: &Derived, drift: Option<&(String, bool)>) -> String {
     out
 }
 
-/// Exit code 0 when everything was read, 2 when some repositories were not.
+/// What a run did upstream.
+struct Upstream {
+    report: apply::Report,
+    skipped: Vec<(String, String)>,
+}
+
+/// The outputs `--apply` would write: the public ones, of the wanted organisations, and in an
+/// event run only those that were written before or belong to the repository of the event.
+fn upstream_items(
+    options: &Options,
+    derived: &Derived,
+    applied: &apply::Applied,
+) -> (Vec<apply::Item>, Vec<(String, String)>) {
+    let wanted = |org: &str| wanted_org(options, org);
+    let (mut items, skipped) = apply::items(&derived.public, &derived.graph, &wanted);
+    if let Some(repository) = &options.repository {
+        let org = repository.split('/').next().unwrap_or("");
+        let own = [
+            format!("page/{repository}"),
+            format!("profile/{org}"),
+            format!("index/{org}"),
+        ];
+        items.retain(|item| {
+            item.keys()
+                .iter()
+                .any(|key| own.contains(key) || applied.has(key))
+        });
+    }
+    (items, skipped)
+}
+
+/// Exit code 0 when everything was read (and written, with `--apply`), 2 when not.
 pub fn run(options: Options) -> Result<u8> {
     let state = State::open(options.state_dir.clone())?;
     let mut drift_result = None;
+    let mut upstream = None;
     let (label, derived) = if let Some(origin) = &options.origin {
         if options.forge != Forge::Forgejo {
             return Err("Relations reads Forgejo only".into());
+        }
+        if let Some(repository) = &options.repository {
+            cfrg::native::path(repository, false)?;
         }
         let endpoint = Endpoint {
             origin: origin.clone(),
@@ -876,9 +1110,20 @@ pub fn run(options: Options) -> Result<u8> {
                 .ok_or("--token-env is required with --origin")?,
         };
         endpoint.validate()?;
-        let mut opened = crate::contents::open(Some(state.dir.join("transport")))?;
+        let mut opened =
+            crate::contents::open_for(Some(state.dir.join("transport")), options.apply)?;
         let mut spaced =
             crate::contents::Spaced::new(&mut opened.http, Duration::from_millis(options.gap_ms));
+        let trees = match &options.repository {
+            Some(_) => state
+                .load("trees.json")
+                .and_then(|v| v.as_object().cloned())
+                .ok_or("The state holds no trees: run once without --repository first")?
+                .iter()
+                .filter_map(|(repository, tree)| Some((repository.clone(), Tree::from_json(tree)?)))
+                .collect(),
+            None => BTreeMap::new(),
+        };
         let mut live = Live {
             io: Meter {
                 inner: &mut spaced,
@@ -886,9 +1131,12 @@ pub fn run(options: Options) -> Result<u8> {
             },
             endpoint,
             state: &state,
+            trees,
+            only: options.repository.clone(),
         };
         let mut derived = derive(&options, &mut live)?;
-        if options.drift {
+        live.remember(&derived.listing)?;
+        if options.drift && options.repository.is_none() {
             let repo = options
                 .registry_repo
                 .as_deref()
@@ -910,9 +1158,29 @@ pub fn run(options: Options) -> Result<u8> {
                 }
             }
         }
+        if options.apply {
+            let author = apply::Author {
+                name: options
+                    .author_name
+                    .clone()
+                    .ok_or("--apply needs --author-name")?,
+                email: options
+                    .author_email
+                    .clone()
+                    .ok_or("--apply needs --author-email")?,
+            };
+            let applied = apply::Applied::open(&state.dir);
+            let (items, skipped) = upstream_items(&options, &derived, &applied);
+            let endpoint = live.endpoint.clone();
+            let report = apply::apply(&mut live.io, &endpoint, &applied, &author, &items)?;
+            upstream = Some(Upstream { report, skipped });
+        }
         derived.requests = live.io.sent;
         (origin.clone(), derived)
     } else {
+        if options.apply || options.repository.is_some() {
+            return Err("--apply and --repository read the forge: give --origin".into());
+        }
         let (Some(listing), Some(dir)) = (&options.listing, &options.files_dir) else {
             return Err("Give --origin and --token-env, or --listing and --files-dir".into());
         };
@@ -932,7 +1200,7 @@ pub fn run(options: Options) -> Result<u8> {
         }
         ("the listing".to_owned(), derived)
     };
-    let summary = report(&derived, drift_result.as_ref());
+    let summary = report(&derived, drift_result.as_ref(), upstream.as_ref());
     let written = match &options.output {
         Some(dir) => {
             let public = write_rendered(&options, &dir.join("public"), &derived.public)?;
@@ -942,6 +1210,14 @@ pub fn run(options: Options) -> Result<u8> {
         }
         None => None,
     };
+    let upstream_json = upstream.as_ref().map(|u| {
+        json!({
+            "written": u.report.written.len(),
+            "unchanged": u.report.unchanged,
+            "skipped": u.skipped.len() + u.report.skipped.len(),
+            "failed": u.report.failed.len(),
+        })
+    });
     println!(
         "{}",
         json!({
@@ -952,9 +1228,17 @@ pub fn run(options: Options) -> Result<u8> {
             "requests": derived.requests,
             "findings": derived.graph.findings.len(),
             "written": written,
+            "upstream": upstream_json,
         })
     );
-    Ok(if derived.unread.is_empty() { 0 } else { 2 })
+    let failed = upstream
+        .as_ref()
+        .is_some_and(|u| !u.report.failed.is_empty());
+    Ok(if derived.unread.is_empty() && !failed {
+        0
+    } else {
+        2
+    })
 }
 
 #[cfg(test)]
@@ -977,7 +1261,7 @@ mod tests {
     fn item(full_name: &str, private: bool, description: &str) -> Value {
         json!({
             "full_name": full_name, "private": private, "description": description,
-            "default_branch": "main", "updated_at": "2026-03-04T05:06:07Z",
+            "default_branch": "main", "has_wiki": true, "updated_at": "2026-03-04T05:06:07Z",
             "owner": {"login": full_name.split('/').next().unwrap()},
         })
     }
@@ -1120,6 +1404,233 @@ mod tests {
         again.output = Some(out.clone());
         assert_eq!(run(again).unwrap(), 0);
         assert_eq!(snapshot(&out), first);
+    }
+
+    /// A scripted Forgejo: the replies by path, every request recorded.
+    #[derive(Default)]
+    struct Forge {
+        replies: BTreeMap<String, Value>,
+        seen: Vec<String>,
+    }
+
+    impl Transport for Forge {
+        fn send(&mut self, request: Request) -> Result<Response> {
+            self.seen.push(request.path.clone());
+            let (status, body) = match self.replies.get(&request.path) {
+                Some(body) => (200, body.clone()),
+                None => (404, Value::Null),
+            };
+            Ok(Response { status, body })
+        }
+    }
+
+    fn blob_id(text: &str) -> String {
+        // any 40 hex digits will do for a scripted forge
+        let sum: u64 = text.bytes().map(u64::from).sum();
+        format!("{sum:040x}")
+    }
+
+    /// A repository with one Cargo.toml: the item, the tree and the blob.
+    fn serve(forge: &mut Forge, name: &str, manifest: &str) -> Value {
+        let id = blob_id(manifest);
+        forge.replies.insert(
+            format!("/api/v1/repos/o/{name}/git/trees/main"),
+            json!({"tree": [{"path": "Cargo.toml", "sha": id, "type": "blob"}]}),
+        );
+        forge.replies.insert(
+            format!("/api/v1/repos/o/{name}/git/blobs/{id}"),
+            json!({"encoding": "base64", "content": apply::encode(manifest.as_bytes())}),
+        );
+        let mut item = item(&format!("o/{name}"), false, "A repository");
+        item["id"] = json!(name.len() as u64 * 1000 + u64::from(name.as_bytes()[0]));
+        item["has_wiki"] = json!(true);
+        item["owner"]["email"] = json!("someone@example.invalid");
+        item
+    }
+
+    fn event_options(dir: &Path, repository: Option<&str>) -> Options {
+        let state = dir.to_str().unwrap();
+        let mut args = vec![
+            "--origin",
+            "https://forge.example",
+            "--token-env",
+            "TOKEN",
+            "--state-dir",
+            state,
+            "--forge-host",
+            "forge.example",
+        ];
+        if let Some(repository) = repository {
+            args.extend(["--repository", repository]);
+        }
+        options(&args)
+    }
+
+    fn live<'a>(forge: &'a mut Forge, state: &'a State, options: &Options) -> Live<'a> {
+        let trees = if options.repository.is_some() {
+            state
+                .load("trees.json")
+                .and_then(|v| v.as_object().cloned())
+                .unwrap()
+                .iter()
+                .filter_map(|(r, t)| Some((r.clone(), Tree::from_json(t)?)))
+                .collect()
+        } else {
+            BTreeMap::new()
+        };
+        Live {
+            io: Meter {
+                inner: forge,
+                sent: 0,
+            },
+            endpoint: Endpoint {
+                origin: "https://forge.example".into(),
+                token_env: "TOKEN".into(),
+            },
+            state,
+            trees,
+            only: options.repository.clone(),
+        }
+    }
+
+    const USES_LIB: &str =
+        "[package]\nname = \"app\"\n[dependencies]\nlib = { git = \"https://forge.example/o/lib\" }\n";
+    const USES_NOTHING: &str = "[package]\nname = \"app\"\n";
+
+    #[test]
+    fn an_event_run_reads_one_repository_and_derives_the_rest_from_the_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = State::open(Some(dir.path().to_path_buf())).unwrap();
+        // the full run
+        let mut forge = Forge::default();
+        let items = vec![
+            serve(&mut forge, "lib", "[package]\nname = \"lib\"\n"),
+            serve(&mut forge, "app", USES_LIB),
+            serve(&mut forge, "other", "[package]\nname = \"other\"\n"),
+        ];
+        forge.replies.insert(
+            "/api/v1/repos/search?limit=50&page=1&sort=id&order=asc".into(),
+            json!({"data": items}),
+        );
+        forge.replies.insert(
+            "/api/v1/repos/search?limit=50&page=2&sort=id&order=asc".into(),
+            json!({"data": []}),
+        );
+        forge.replies.insert(
+            "/api/v1/orgs?limit=50&page=1".into(),
+            json!([{"name": "o", "description": "Family o."}]),
+        );
+        forge
+            .replies
+            .insert("/api/v1/orgs?limit=50&page=2".into(), json!([]));
+        let full = event_options(dir.path(), None);
+        let derived = {
+            let mut live = live(&mut forge, &state, &full);
+            let derived = derive(&full, &mut live).unwrap();
+            live.remember(&derived.listing).unwrap();
+            derived
+        };
+        assert_eq!(derived.graph.depends_on("o/app").count(), 1);
+        // the state holds the listing without the owner's account data
+        let saved = fs::read_to_string(dir.path().join("listing.json")).unwrap();
+        assert!(!saved.contains("someone@example.invalid"));
+
+        // the event: app stops using lib; only app is asked for
+        let mut forge = Forge::default();
+        let app = serve(&mut forge, "app", USES_NOTHING);
+        forge.replies.insert("/api/v1/repos/o/app".into(), app);
+        forge.replies.insert(
+            "/api/v1/orgs?limit=50&page=1".into(),
+            json!([{"name": "o", "description": "Family o."}]),
+        );
+        forge
+            .replies
+            .insert("/api/v1/orgs?limit=50&page=2".into(), json!([]));
+        let event = event_options(dir.path(), Some("o/app"));
+        let derived = {
+            let mut live = live(&mut forge, &state, &event);
+            derive(&event, &mut live).unwrap()
+        };
+        assert_eq!(derived.graph.repositories.len(), 3);
+        assert_eq!(derived.graph.depends_on("o/app").count(), 0);
+        assert_eq!(derived.graph.used_by("o/lib").count(), 0);
+        assert!(derived.unread.is_empty());
+        let asked: Vec<&str> = forge.seen.iter().map(String::as_str).collect();
+        assert!(asked.contains(&"/api/v1/repos/o/app"));
+        assert!(asked.contains(&"/api/v1/repos/o/app/git/trees/main"));
+        assert!(
+            asked
+                .iter()
+                .all(|p| !p.contains("/o/lib/") && !p.contains("/o/other/")),
+            "{asked:?}"
+        );
+        // one tree and one changed blob for the repository, plus the organisation list
+        assert_eq!(
+            asked.iter().filter(|p| p.contains("/o/app/git/")).count(),
+            2
+        );
+    }
+
+    #[test]
+    fn an_event_run_writes_only_what_belongs_to_it_or_was_written_before() {
+        let dir = tempfile::tempdir().unwrap();
+        let offline = forge(dir.path(), "Closed work", "An app");
+        let mut files = Offline {
+            listing: offline.listing.clone().unwrap(),
+            dir: offline.files_dir.clone().unwrap(),
+            organisations: None,
+        };
+        let derived = derive(&offline, &mut files).unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let applied = apply::Applied::open(state.path());
+        let keys = |options: &Options| -> Vec<String> {
+            upstream_items(options, &derived, &applied)
+                .0
+                .into_iter()
+                .flat_map(|i| i.keys())
+                .collect()
+        };
+        // a full run offers every public output that has a place (the pages of o/lib and o/app)
+        let full = options(&[]);
+        assert_eq!(keys(&full), ["page/o/app", "page/o/lib"]);
+        // an event for o/app offers its own page; the page of o/lib only once it was written before
+        let state_dir = state.path().to_str().unwrap().to_owned();
+        let event = options(&[
+            "--origin",
+            "https://forge.example",
+            "--token-env",
+            "T",
+            "--state-dir",
+            &state_dir,
+            "--repository",
+            "o/app",
+        ]);
+        assert_eq!(keys(&event), ["page/o/app"]);
+        applied.put("page/o/lib", "an earlier page").unwrap();
+        assert_eq!(keys(&event), ["page/o/app", "page/o/lib"]);
+    }
+
+    #[test]
+    fn an_event_run_without_an_earlier_full_run_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = State::open(Some(dir.path().to_path_buf())).unwrap();
+        let mut forge = Forge::default();
+        let event = event_options(dir.path(), Some("o/app"));
+        let mut io = Live {
+            io: Meter {
+                inner: &mut forge,
+                sent: 0,
+            },
+            endpoint: Endpoint {
+                origin: "https://forge.example".into(),
+                token_env: "TOKEN".into(),
+            },
+            state: &state,
+            trees: BTreeMap::new(),
+            only: event.repository.clone(),
+        };
+        let error = derive(&event, &mut io).err().unwrap().to_string();
+        assert!(error.contains("run once without --repository"), "{error}");
     }
 
     #[test]
