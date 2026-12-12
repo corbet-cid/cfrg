@@ -10,6 +10,10 @@ All notable changes are recorded here. The format follows
 - `cfrg-serve`: `start_commands` in the configuration queues the named hook commands once at start, with no arguments
   (`["copy"]` = the git copy of every repository): the catch-up for deliveries sent while the service was down, which Forgejo
   never retries. Unconfigured keys are logged and skipped. The `copy` step of `cfrg daily` stays as the daily audit of the copy.
+- `cfrg-serve`: two hooks that wake a cluster job instead of a timer. `/hooks/replicate` (every `push`, one coalesced key) runs
+  `hook_commands.replicate`; `/hooks/rebasered` (`action_run_success`, or a `push` to the default branch) runs
+  `hook_commands.rebasered` with `OWNER/REPO`, one key per repository. Both run on a third worker of their own, so a
+  command that waits for a cluster Job never delays a copy.
 
 ## [0.3.1]
 

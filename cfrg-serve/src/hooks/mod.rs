@@ -21,6 +21,8 @@ pub mod gate;
 pub mod handoff;
 pub mod lockrefresh;
 pub mod place;
+pub mod rebasered;
+pub mod replicate;
 
 /// One unit of work: run `hook_commands[command]` with `args` appended.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,6 +44,8 @@ const HOOKS: &[(&str, Planner)] = &[
     (handoff::PATH, handoff::plan),
     (lockrefresh::PATH, lockrefresh::plan),
     (place::PATH, place::plan),
+    (rebasered::PATH, rebasered::plan),
+    (replicate::PATH, replicate::plan),
 ];
 
 pub fn lookup(path: &str) -> Option<&'static str> {
@@ -77,26 +81,38 @@ pub(crate) fn valid_repo(s: &str) -> bool {
 
 /// Commands with their own worker (seconds-long, time-critical): the rest share the one slow worker.
 const FAST: &[&str] = &["handoff"];
+/// Commands that run a cluster Job and wait for its end (minutes): their own worker, so they never delay a copy.
+const JOBS: &[&str] = &["rebasered", "replicate"];
 
 /// The queue: a bounded channel per worker plus the set of keys waiting in them.
 pub struct Queue {
     tx: mpsc::Sender<Job>,
     fast_tx: mpsc::Sender<Job>,
+    jobs_tx: mpsc::Sender<Job>,
     pending: Mutex<HashSet<String>>,
 }
 
 impl Queue {
-    pub fn new() -> (Self, mpsc::Receiver<Job>, mpsc::Receiver<Job>) {
+    /// The queue and its three receivers: the slow worker's, the fast worker's, the jobs worker's.
+    pub fn new() -> (
+        Self,
+        mpsc::Receiver<Job>,
+        mpsc::Receiver<Job>,
+        mpsc::Receiver<Job>,
+    ) {
         let (tx, rx) = mpsc::channel(256);
         let (fast_tx, fast_rx) = mpsc::channel(256);
+        let (jobs_tx, jobs_rx) = mpsc::channel(256);
         (
             Self {
                 tx,
                 fast_tx,
+                jobs_tx,
                 pending: Mutex::new(HashSet::new()),
             },
             rx,
             fast_rx,
+            jobs_rx,
         )
     }
 
@@ -113,6 +129,8 @@ impl Queue {
         }
         let tx = if FAST.contains(&job.command) {
             &self.fast_tx
+        } else if JOBS.contains(&job.command) {
+            &self.jobs_tx
         } else {
             &self.tx
         };
@@ -242,9 +260,27 @@ mod tests {
                 args: vec![],
             }]
         );
-        let (q, mut rx, _fast) = Queue::new();
+        let (q, mut rx, _fast, _jobs) = Queue::new();
         assert_eq!(q.enqueue(jobs[0].clone()), "queued");
         assert_eq!(rx.try_recv().unwrap().command, "copy");
+    }
+
+    #[test]
+    fn cluster_job_commands_have_their_own_lane() {
+        let (q, mut rx, mut fast, mut jobs) = Queue::new();
+        let job = |command| Job {
+            command,
+            key: "all".into(),
+            args: vec![],
+        };
+        assert_eq!(q.enqueue(job("replicate")), "queued");
+        assert_eq!(q.enqueue(job("replicate")), "duplicate");
+        assert_eq!(q.enqueue(job("rebasered")), "queued");
+        assert_eq!(q.enqueue(job("copy")), "queued");
+        assert_eq!(jobs.try_recv().unwrap().command, "replicate");
+        assert_eq!(jobs.try_recv().unwrap().command, "rebasered");
+        assert_eq!(rx.try_recv().unwrap().command, "copy");
+        assert!(fast.try_recv().is_err());
     }
 
     #[test]
@@ -262,7 +298,7 @@ mod tests {
 
     #[test]
     fn queue_drops_a_duplicate_until_taken() {
-        let (q, mut rx, _fast) = Queue::new();
+        let (q, mut rx, _fast, _jobs) = Queue::new();
         let job = || Job {
             command: "copy",
             key: "a/b".into(),
@@ -277,7 +313,7 @@ mod tests {
 
     #[test]
     fn handoff_has_its_own_lane() {
-        let (q, mut rx, mut fast) = Queue::new();
+        let (q, mut rx, mut fast, _jobs) = Queue::new();
         let job = |command| Job {
             command,
             key: "a/b".into(),
