@@ -532,67 +532,67 @@ mod tests {
     }
 
     fn one() -> BTreeMap<String, (String, String)> {
-        names(&[("corbet-nix", "nixram-corbet-ch", "nixram")])
+        names(&[("corbet-nix", "nixsample-corbet-ch", "nixsample")])
     }
 
     #[test]
     fn a_name_is_matched_only_where_it_stands_alone() {
-        let text = "cnix-corbet-ch nixram-corbet-ch nixram-corbet-ch-v3 nixram-corbet-chx xnixram-corbet-ch nixram-corbet-ch.git nixram-corbet-ch - x";
+        let text = "cnix-corbet-ch nixsample-corbet-ch nixsample-corbet-ch-v3 nixsample-corbet-chx xnixsample-corbet-ch nixsample-corbet-ch.git nixsample-corbet-ch - x";
         let hits = find(text, &one());
         assert_eq!(hits.len(), 3);
         assert_eq!(
             substitute(text, &hits),
-            "cnix-corbet-ch nixram nixram-corbet-ch-v3 nixram-corbet-chx xnixram-corbet-ch nixram.git nixram - x"
+            "cnix-corbet-ch nixsample nixsample-corbet-ch-v3 nixsample-corbet-chx xnixsample-corbet-ch nixsample.git nixsample - x"
         );
     }
 
     #[test]
     fn only_the_own_organisation_or_no_path_is_rewritten() {
-        let text = "git+https://forge/corbet-nix/nixram-corbet-ch.git github:corbet-nix/nixram-corbet-ch/rev \
-                    github:other-owner/nixram-corbet-ch ~/nix/nixram-corbet-ch";
+        let text = "git+https://forge/corbet-nix/nixsample-corbet-ch.git github:corbet-nix/nixsample-corbet-ch/rev \
+                    github:other-owner/nixsample-corbet-ch ~/nix/nixsample-corbet-ch";
         let hits = find(text, &one());
         let kept: Vec<bool> = hits.iter().map(|h| h.kept.is_some()).collect();
         assert_eq!(kept, vec![false, false, true, true]);
         assert_eq!(
             substitute(text, &hits),
-            "git+https://forge/corbet-nix/nixram.git github:corbet-nix/nixram/rev \
-             github:other-owner/nixram-corbet-ch ~/nix/nixram-corbet-ch"
+            "git+https://forge/corbet-nix/nixsample.git github:corbet-nix/nixsample/rev \
+             github:other-owner/nixsample-corbet-ch ~/nix/nixsample-corbet-ch"
         );
     }
 
     #[test]
     fn a_name_that_is_a_prefix_of_another_does_not_swallow_it() {
         let map = names(&[
-            ("o", "nixhome-corbet-ch", "nixhome"),
-            ("o", "nixhomes-corbet-ch", "nixhomes"),
+            ("o", "nixsample-corbet-ch", "nixsample"),
+            ("o", "nixsamples-corbet-ch", "nixsamples"),
         ]);
-        let hits = find("o/nixhome-corbet-ch o/nixhomes-corbet-ch", &map);
+        let hits = find("o/nixsample-corbet-ch o/nixsamples-corbet-ch", &map);
         assert_eq!(
-            substitute("o/nixhome-corbet-ch o/nixhomes-corbet-ch", &hits),
-            "o/nixhome o/nixhomes"
+            substitute("o/nixsample-corbet-ch o/nixsamples-corbet-ch", &hits),
+            "o/nixsample o/nixsamples"
         );
     }
 
     #[test]
     fn the_rewrite_is_idempotent() {
-        let text = "corbet-nix/nixram-corbet-ch";
+        let text = "corbet-nix/nixsample-corbet-ch";
         let once = substitute(text, &find(text, &one()));
         assert!(find(&once, &one()).is_empty());
     }
 
     const LOCK: &str = r#"{
   "nodes": {
-    "nixram": {
+    "nixsample": {
       "locked": {
         "rev": "0123456789012345678901234567890123456789",
         "type": "git",
-        "url": "https://forge/corbet-nix/nixram-corbet-ch.git"
+        "url": "https://forge/corbet-nix/nixsample-corbet-ch.git"
       },
       "original": {
         "type": "git",
-        "url": "https://forge/corbet-nix/nixram-corbet-ch.git"
+        "url": "https://forge/corbet-nix/nixsample-corbet-ch.git"
       },
-      "note": "corbet-nix/nixram-corbet-ch"
+      "note": "corbet-nix/nixsample-corbet-ch"
     }
   },
   "version": 7
@@ -603,8 +603,8 @@ mod tests {
     fn a_flake_lock_changes_only_on_its_url_lines() {
         let (out, hits) = rewrite_lock(LOCK, &one()).unwrap();
         assert_eq!(hits.iter().filter(|h| h.kept.is_none()).count(), 2);
-        assert_eq!(out.matches("corbet-nix/nixram.git").count(), 2);
-        assert!(out.contains(r#""note": "corbet-nix/nixram-corbet-ch""#));
+        assert_eq!(out.matches("corbet-nix/nixsample.git").count(), 2);
+        assert!(out.contains(r#""note": "corbet-nix/nixsample-corbet-ch""#));
         assert!(out.contains("0123456789012345678901234567890123456789"));
         assert_eq!(out.lines().count(), LOCK.lines().count());
     }

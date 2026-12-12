@@ -7,16 +7,16 @@ use std::{
 
 const LOCK: &str = r#"{
   "nodes": {
-    "nixiac": {
+    "nixsample": {
       "locked": {
         "narHash": "sha256-abc",
         "rev": "0123456789012345678901234567890123456789",
         "type": "git",
-        "url": "https://forge.example/corbet-nix/nixiac-corbet-ch.git?rev=0123456789012345678901234567890123456789"
+        "url": "https://forge.example/corbet-nix/nixsample-corbet-ch.git?rev=0123456789012345678901234567890123456789"
       },
       "original": {
         "type": "git",
-        "url": "https://forge.example/corbet-nix/nixiac-corbet-ch.git"
+        "url": "https://forge.example/corbet-nix/nixsample-corbet-ch.git"
       }
     }
   },
@@ -54,11 +54,11 @@ fn fixture() -> (tempfile::TempDir, PathBuf, PathBuf) {
     let repo = dir.path().join("repo");
     for (path, text) in [
         ("flake.lock", LOCK),
-        ("flake.nix", "inputs.nixiac.url = \"git+https://forge.example/corbet-nix/nixiac-corbet-ch.git\";\n# nixiac-corbet-ch\n"),
-        ("docs/readme.md", "see corbet-nix/nixiac-corbet-ch and github:other-owner/nixiac-corbet-ch and ~/nix/nixiac-corbet-ch\ncnix-corbet-ch stays, nixiac-corbet-ch-v3 stays\n"),
-        ("gitops/rendered/x.yaml", "corbet-nix/nixiac-corbet-ch\n"),
-        ("todo/done/old.md", "corbet-nix/nixiac-corbet-ch\n"),
-        ("notes/skip/x.md", "corbet-nix/nixiac-corbet-ch\n"),
+        ("flake.nix", "inputs.nixsample.url = \"git+https://forge.example/corbet-nix/nixsample-corbet-ch.git\";\n# nixsample-corbet-ch\n"),
+        ("docs/readme.md", "see corbet-nix/nixsample-corbet-ch and github:other-owner/nixsample-corbet-ch and ~/nix/nixsample-corbet-ch\ncnix-corbet-ch stays, nixsample-corbet-ch-v3 stays\n"),
+        ("gitops/rendered/x.yaml", "corbet-nix/nixsample-corbet-ch\n"),
+        ("todo/done/old.md", "corbet-nix/nixsample-corbet-ch\n"),
+        ("notes/skip/x.md", "corbet-nix/nixsample-corbet-ch\n"),
     ] {
         let file = repo.join(path);
         fs::create_dir_all(file.parent().unwrap()).unwrap();
@@ -66,7 +66,7 @@ fn fixture() -> (tempfile::TempDir, PathBuf, PathBuf) {
     }
     fs::write(
         repo.join("blob.bin"),
-        b"\xff\xfecorbet-nix/nixiac-corbet-ch\n",
+        b"\xff\xfecorbet-nix/nixsample-corbet-ch\n",
     )
     .unwrap();
     git(dir.path(), &["init", "-q", "repo"]);
@@ -75,7 +75,7 @@ fn fixture() -> (tempfile::TempDir, PathBuf, PathBuf) {
     let map = dir.path().join("map.tsv");
     fs::write(
         &map,
-        "# map\ncorbet-nix/nixiac-corbet-ch\tcorbet-nix/nixiac\n",
+        "# map\ncorbet-nix/nixsample-corbet-ch\tcorbet-nix/nixsample\n",
     )
     .unwrap();
     (dir, repo, map)
@@ -134,14 +134,14 @@ fn apply_rewrites_the_urls_and_never_the_revisions_and_is_idempotent() {
         String::from_utf8_lossy(&out.stderr)
     );
     let lock = fs::read_to_string(repo.join("flake.lock")).unwrap();
-    assert_eq!(lock, LOCK.replace("nixiac-corbet-ch", "nixiac"));
+    assert_eq!(lock, LOCK.replace("nixsample-corbet-ch", "nixsample"));
     assert!(lock.contains("0123456789012345678901234567890123456789"));
     assert!(lock.contains("sha256-abc"));
     let readme = fs::read_to_string(repo.join("docs/readme.md")).unwrap();
-    assert!(readme.contains("see corbet-nix/nixiac and"));
-    assert!(readme.contains("github:other-owner/nixiac-corbet-ch"));
-    assert!(readme.contains("~/nix/nixiac-corbet-ch"));
-    assert!(readme.contains("cnix-corbet-ch stays, nixiac-corbet-ch-v3 stays"));
+    assert!(readme.contains("see corbet-nix/nixsample and"));
+    assert!(readme.contains("github:other-owner/nixsample-corbet-ch"));
+    assert!(readme.contains("~/nix/nixsample-corbet-ch"));
+    assert!(readme.contains("cnix-corbet-ch stays, nixsample-corbet-ch-v3 stays"));
     // generated trees, history folders, excluded prefixes and binary files are never touched
     for kept in [
         "gitops/rendered/x.yaml",
@@ -151,7 +151,7 @@ fn apply_rewrites_the_urls_and_never_the_revisions_and_is_idempotent() {
         assert!(
             fs::read_to_string(repo.join(kept))
                 .unwrap()
-                .contains("nixiac-corbet-ch"),
+                .contains("nixsample-corbet-ch"),
             "{kept}"
         );
     }
@@ -199,7 +199,7 @@ fn apply_refuses_a_dirty_checkout() {
 #[test]
 fn a_flake_lock_that_is_not_json_stops_the_run() {
     let (_dir, repo, map) = fixture();
-    fs::write(repo.join("flake.lock"), "not json nixiac-corbet-ch\n").unwrap();
+    fs::write(repo.join("flake.lock"), "not json nixsample-corbet-ch\n").unwrap();
     git(&repo, &["commit", "-q", "-am", "break"]);
     let out = tree(&map, &repo, &["--apply"]);
     assert!(!out.status.success());
