@@ -6,7 +6,7 @@
 | Container image | flake output `cfrg-serve-image` | a layered image (`dockerTools`) with the `cfrg-serve` binary and a CA bundle, nothing else, running as an unprivileged user (`65534:65534`). `nix build .#cfrg-serve-image` produces the archive for `docker load` or `podman load`. |
 | Build from source | `cfrg-cli/Cargo.toml`, `cfrg-serve/Cargo.toml` | `cargo build --release -p cfrg-cli -p cfrg-serve`; the binaries are `cfrg` and `cfrg-serve`. Current stable Rust, no exact compiler pin (the workspace sets no `rust-version`). |
 
-The `v0.4.0` release carries Linux x86_64 binaries of `cfrg` and `cfrg-serve`, the third-party programs listed in [release](release.md), and a `SHA256SUMS` file. For any other platform, build from the flake or from source.
+The `v0.5.0` release carries Linux x86_64 binaries of `cfrg` and `cfrg-serve`, the third-party programs listed in [release](release.md), and a `SHA256SUMS` file. For any other platform, build from the flake or from source.
 
 ## With Nix
 

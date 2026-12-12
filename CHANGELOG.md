@@ -6,6 +6,8 @@ All notable changes are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.5.0]
+
 ### Added
 - `cfrg-serve`: `start_commands` in the configuration queues the named hook commands once at start, with no arguments
   (`["copy"]` = the git copy of every repository): the catch-up for deliveries sent while the service was down, which Forgejo
