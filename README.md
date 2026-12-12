@@ -3,7 +3,7 @@
 cfrg keeps a project that lives on a Forgejo (or Codeberg) server present on
 GitHub, GitLab and Bitbucket, without running anything on those three.
 
-Status: pre-1.0 (`0.3.1`, see the [changelog](CHANGELOG.md)). Every feature below names the code, test or page that
+Status: pre-1.0 (`0.5.0`, see the [changelog](CHANGELOG.md)). Every feature below names the code, test or page that
 backs it. What is not in the table does not exist.
 
 ## The problem
