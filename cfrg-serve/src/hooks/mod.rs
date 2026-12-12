@@ -10,7 +10,10 @@ use http::HeaderMap;
 use serde_json::{json, Value};
 use std::{
     collections::HashSet,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
+    },
 };
 use tokio::sync::mpsc;
 
@@ -82,6 +85,9 @@ pub(crate) fn valid_repo(s: &str) -> bool {
 }
 
 /// Commands with their own worker (seconds-long, time-critical): the rest share the one slow worker.
+/// Green runs dropped by [`rebasered::plan`] since the process started; every `filtered` log line carries the running total.
+static FILTERED: AtomicU64 = AtomicU64::new(0);
+
 const FAST: &[&str] = &["handoff"];
 /// Commands that hand an event on to the cluster (the deployment's command records it for a separate job starter, so the
 /// internet-facing service never holds the right to start a Job): their own worker, so a slow or unreachable cluster API
@@ -161,6 +167,16 @@ pub fn accept(
     payload: &Value,
 ) -> (u16, &'static str) {
     let Some(job) = plan(path, headers, payload) else {
+        if path == rebasered::PATH {
+            if let Some((repository, reference)) = rebasered::filtered(headers, payload) {
+                // a green run that can change nothing: not queued, so it cannot shadow a real event of the same key
+                let total = FILTERED.fetch_add(1, Ordering::Relaxed) + 1;
+                log(
+                    "filtered",
+                    json!({"kind": "hook", "command": "rebasered", "repository": repository, "ref": reference, "filtered_total": total}),
+                );
+            }
+        }
         return (200, "ignored"); // another event or action: the sender must not retry
     };
     if !bridge.ctx().cfg.hook_commands.contains_key(job.command) {
