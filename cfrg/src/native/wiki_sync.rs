@@ -871,7 +871,7 @@ impl<'a> Session<'a> {
                 "a GitHub wiki push needs the write gate's kill switch and pause folder".into(),
             );
         };
-        if kill.exists() || paused.join(org).exists() {
+        if kill.exists() || crate::gate::org_paused_now(paused, org) {
             row["pushed"] = json!(false);
             row["note"] = json!("held by the write gate (kill switch or paused organisation)");
             return Ok(row);

@@ -1238,7 +1238,7 @@ fn transfer_one(
                 options
                     .github_paused_dir
                     .as_ref()
-                    .is_some_and(|dir| dir.join(org).exists())
+                    .is_some_and(|dir| cfrg::gate::org_paused_now(dir, org))
             }) {
                 Some("gate-paused".into())
             } else if write

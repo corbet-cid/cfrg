@@ -952,3 +952,196 @@ fn a_copy_only_branch_that_moved_after_the_plan_is_not_deleted() {
     );
     assert_eq!(f.rev("dest/o/r.git", "main"), f.rev("src.git", "main"));
 }
+
+// ---- every hold ends by itself: a pause is a speed brake, and nothing waits for a person ----
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+impl Fixture {
+    /// The record the gate writes when GitHub throttles it, written `age` seconds ago.
+    fn back_off(&self, org: &str, age: u64) {
+        fs::create_dir_all(self.root.join("paused")).unwrap();
+        fs::write(
+            self.root.join("paused").join(org),
+            serde_json::json!({"since": unix_now() - age, "cause": "HTTP 429"}).to_string(),
+        )
+        .unwrap();
+    }
+
+    /// What the daily flag probe last read, beside the pause folder.
+    fn probe_reads(&self, org: &str, state: &str) {
+        fs::write(
+            self.root.join("flags.json"),
+            serde_json::json!({org: {"state": state, "checked": "2026-12-12T04:10:03Z", "expected": "normal"}}).to_string(),
+        )
+        .unwrap();
+    }
+}
+
+/// A throttling answer backs the organisation off for one hourly window. The push that waits stays queued and goes out on the
+/// first flush after the window, and the spent record is removed by that flush.
+#[test]
+fn a_back_off_ends_with_its_window_and_the_waiting_push_goes_out() {
+    let f = fixture();
+    f.write_config(serde_json::json!({}), serde_json::json!({}));
+    f.back_off("o", 10);
+    let held = f.flush();
+    assert_eq!(
+        held["flush"][0]["verdict"], "held: organisation is paused",
+        "{held}"
+    );
+    assert!(f.dest_refs().is_empty());
+    let status = f.status();
+    assert_eq!(status["paused"], serde_json::json!(["o"]));
+    assert_eq!(status["holds"]["o"]["hold"], "backoff");
+    assert_eq!(
+        status["queue"][0]["repo"], "o/r",
+        "the write waits in the queue"
+    );
+
+    // The window is over (the record is older than an hour): the same flush call now writes, and nobody lifted anything.
+    f.back_off("o", 3601);
+    let status = f.status();
+    assert_eq!(
+        status["paused"],
+        serde_json::json!([]),
+        "a spent record is not a hold: {status}"
+    );
+    let done = f.flush();
+    assert_eq!(done["flush"][0]["verdict"], "pushed", "{done}");
+    assert_eq!(done["released"], serde_json::json!(["o"]));
+    assert_eq!(f.rev("dest/o/r.git", "main"), f.rev("src.git", "main"));
+    assert!(
+        !f.root.join("paused/o").exists(),
+        "the spent record is removed"
+    );
+}
+
+/// While GitHub reads an organisation as flagged the gate skips its writes, because they cannot succeed; the day the daily probe
+/// reads it normal the next flush writes by itself, with no file removed by hand.
+#[test]
+fn a_flagged_organisation_is_skipped_until_the_probe_reads_it_normal() {
+    let f = fixture();
+    f.write_config(serde_json::json!({}), serde_json::json!({}));
+    f.probe_reads("o", "flagged");
+    let held = f.flush();
+    assert_eq!(
+        held["flush"][0]["verdict"], "held: organisation is paused",
+        "{held}"
+    );
+    assert!(f.dest_refs().is_empty());
+    assert_eq!(f.status()["holds"]["o"]["hold"], "flagged");
+    // A second flush changes nothing and spends nothing.
+    f.flush();
+    assert_eq!(f.status()["pushes"]["hour"], 0);
+
+    f.probe_reads("o", "normal");
+    let done = f.flush();
+    assert_eq!(done["flush"][0]["verdict"], "pushed", "{done}");
+    assert_eq!(f.status()["paused"], serde_json::json!([]));
+}
+
+/// The pause directories the old probe and the old gate left behind (empty, never removed) are older than their cause: once their
+/// organisation reads normal they hold nothing, and the first executing flush removes them. A fresh one still holds, and a dry
+/// run removes nothing.
+#[test]
+fn an_old_pause_directory_holds_nothing_and_a_fresh_one_still_does() {
+    let f = fixture();
+    f.write_config(serde_json::json!({}), serde_json::json!({}));
+    f.probe_reads("o", "normal");
+    fs::create_dir_all(f.root.join("paused/o")).unwrap();
+    let held = f.flush();
+    assert_eq!(
+        held["flush"][0]["verdict"], "held: organisation is paused",
+        "a fresh directory holds: {held}"
+    );
+
+    fs::File::open(f.root.join("paused/o"))
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(40 * 86_400))
+        .unwrap();
+    gate(&f.root, &["enqueue", "o/r"], false);
+    let dry = gate(&f.root, &["flush"], false);
+    assert_eq!(dry["flush"][0]["verdict"], "would push", "{dry}");
+    assert!(
+        f.root.join("paused/o").exists(),
+        "a dry run removes nothing"
+    );
+    assert!(dry.get("released").is_none());
+
+    let done = f.flush();
+    assert_eq!(done["flush"][0]["verdict"], "pushed", "{done}");
+    assert_eq!(done["released"], serde_json::json!(["o"]));
+    assert!(!f.root.join("paused/o").exists());
+}
+
+/// A budget hold ends with its window: a push held by the repository gap stays queued, and once the ledger entry that caused the
+/// hold is older than the gap, the next flush pushes it. The kill switch is the one hold that stays until a person removes it; the
+/// gate never touches it.
+#[test]
+fn a_budget_hold_ends_with_its_window_and_only_the_kill_switch_waits_for_a_person() {
+    let f = fixture();
+    f.write_config(
+        serde_json::json!({"budgets": {"repo_min_gap_secs": 600}}),
+        serde_json::json!({}),
+    );
+    assert_eq!(f.flush()["flush"][0]["verdict"], "pushed");
+    git(&f.work, &["commit", "-q", "--allow-empty", "-m", "p3"]);
+    git(
+        &f.work,
+        &["push", "-q", "../src.git", "HEAD:refs/heads/main"],
+    );
+    let held = f.flush();
+    assert!(
+        held["flush"][0]["verdict"]
+            .as_str()
+            .unwrap()
+            .starts_with("held: repository gap"),
+        "{held}"
+    );
+    assert_ne!(f.rev("dest/o/r.git", "main"), f.rev("src.git", "main"));
+
+    // 601 seconds later (the ledger says the push was that long ago), the gap is over.
+    let ledger = f.root.join("state/ledger.jsonl");
+    let aged: Vec<String> = fs::read_to_string(&ledger)
+        .unwrap()
+        .lines()
+        .map(|line| {
+            let mut entry: serde_json::Value = serde_json::from_str(line).unwrap();
+            entry["ts"] = serde_json::json!(entry["ts"].as_u64().unwrap() - 601);
+            entry.to_string()
+        })
+        .collect();
+    fs::write(&ledger, aged.join("\n") + "\n").unwrap();
+    let done = f.flush();
+    assert_eq!(done["flush"][0]["verdict"], "pushed", "{done}");
+    assert_eq!(f.rev("dest/o/r.git", "main"), f.rev("src.git", "main"));
+
+    // The kill switch holds whatever the windows say, and the gate leaves it where it is.
+    fs::create_dir_all(f.root.join("kill")).unwrap();
+    git(&f.work, &["commit", "-q", "--allow-empty", "-m", "p4"]);
+    git(
+        &f.work,
+        &["push", "-q", "../src.git", "HEAD:refs/heads/main"],
+    );
+    f.back_off("o", 7200);
+    f.probe_reads("o", "normal");
+    let killed = f.flush();
+    assert!(
+        killed["flush"][0]["verdict"]
+            .as_str()
+            .unwrap()
+            .contains("kill switch"),
+        "{killed}"
+    );
+    assert!(
+        f.root.join("kill").exists(),
+        "the gate never removes the kill switch"
+    );
+    assert_eq!(f.status()["kill_switch"], true);
+}

@@ -201,13 +201,9 @@ fn status(config: &Config) -> Result<Value> {
     let now = now();
     let entries = Ledger::new(&config.state_dir).load(now)?;
     let queue = gate::load_queue(&config.state_dir)?;
-    let paused: Vec<String> = std::fs::read_dir(&config.paused_dir)
-        .map(|rd| {
-            rd.flatten()
-                .filter_map(|e| e.file_name().into_string().ok())
-                .collect()
-        })
-        .unwrap_or_default();
+    // Only the organisations held back right now: a spent back-off record or an organisation the probe reads normal is not listed.
+    let holds = gate::holds(&config.paused_dir, now);
+    let paused: Vec<&String> = holds.keys().collect();
     let mut diverged = gate::load_diverged(&config.state_dir)?;
     diverged.retain(|name, _| config.repos.contains_key(name));
     let b = &config.budgets;
@@ -217,6 +213,8 @@ fn status(config: &Config) -> Result<Value> {
         "kill_switch": config.kill_switch.exists(),
         "hold_tags": config.hold_tags,
         "paused": paused,
+        // Why each is held and until when: `flagged` ends when the probe reads the organisation normal, `backoff` at `until`.
+        "holds": holds,
         "queue": queue,
         "max_prune": config.max_prune,
         // Repositories the gate holds back (diverged copy, too many copy-only branches, a rejected push): `diverged.json`.
@@ -518,8 +516,8 @@ pub(crate) fn github(
     match api_request(api, token, method, path, body) {
         Ok(answer) => {
             if blocked(&format!("HTTP {}", answer.status)) {
-                // The first sign of throttling or abuse pauses the whole organisation until the operator resumes it.
-                std::fs::create_dir_all(config.paused_dir.join(org))?;
+                // The first sign of throttling or abuse backs the whole organisation off for one hourly window.
+                config.pause(org, now(), &format!("HTTP {}", answer.status))?;
                 return Err(failure(format!(
                     "{org} paused after HTTP {}",
                     answer.status
@@ -529,7 +527,7 @@ pub(crate) fn github(
         }
         Err(error) => {
             if blocked(&error.to_string()) {
-                std::fs::create_dir_all(config.paused_dir.join(org))?;
+                config.pause(org, now(), "a throttling answer")?;
                 return Err(failure(format!("{org} paused after a throttling answer")));
             }
             Err(error)
@@ -567,7 +565,7 @@ fn create(
         now,
         ledger: &entries,
         kill_switch_set: config.kill_switch.exists(),
-        org_paused: config.paused_dir.join(org).exists(),
+        org_paused: config.org_paused(org, now),
     };
     if let Err(deny) = gate::decide(
         &config.budgets,
@@ -874,7 +872,7 @@ fn actions(config: &Config, token_env: &str, api: &str, name: &str, execute: boo
     if config.kill_switch.exists() {
         return Err(failure("kill switch is set"));
     }
-    if config.paused_dir.join(org).exists() {
+    if config.org_paused(org, now()) {
         return Err(failure(format!("{org} is paused")));
     }
     if !execute {
@@ -943,7 +941,7 @@ fn dispatch(
         now,
         ledger: &entries,
         kill_switch_set: config.kill_switch.exists(),
-        org_paused: config.paused_dir.join(org).exists(),
+        org_paused: config.org_paused(org, now),
     };
     if let Err(deny) = gate::decide(
         &config.budgets,
@@ -1035,6 +1033,12 @@ fn flush(
     let mut entries = ledger.load(now())?;
     let mut queue = gate::load_queue(&config.state_dir)?;
     let order = gate::order(config, &queue);
+    // A back-off record whose window is over is spent: remove it (an executing flush only, a dry run changes nothing).
+    let released = if execute {
+        gate::release_ended(&config.paused_dir, now())
+    } else {
+        Vec::new()
+    };
     // An executing flush reads the credential once: the destination read (ls-remote), every creation and every push use it, so a
     // fill never falls back to anonymous requests (STOP 7 of ds-ghfill: no anonymous probing of missing destinations).
     let token = if execute {
@@ -1121,7 +1125,7 @@ fn flush(
                     now,
                     ledger: &entries,
                     kill_switch_set: config.kill_switch.exists(),
-                    org_paused: config.paused_dir.join(org).exists(),
+                    org_paused: config.org_paused(org, now),
                 };
                 let verdict =
                     gate::decide(&config.budgets, &world, entry.lane, org, repo, Kind::Create);
@@ -1134,7 +1138,7 @@ fn flush(
                 now,
                 ledger: &entries,
                 kill_switch_set: config.kill_switch.exists(),
-                org_paused: config.paused_dir.join(org).exists(),
+                org_paused: config.org_paused(org, now),
             };
             if let Err(deny) = gate::decide(
                 &config.budgets,
@@ -1252,7 +1256,7 @@ fn flush(
             now,
             ledger: &entries,
             kill_switch_set: config.kill_switch.exists(),
-            org_paused: config.paused_dir.join(org).exists(),
+            org_paused: config.org_paused(org, now),
         };
         if let Err(deny) = gate::decide(&config.budgets, &world, entry.lane, org, repo, Kind::Push)
         {
@@ -1416,7 +1420,11 @@ fn flush(
                 }
             }
             if scan.offending_runs > 0 || scan.bot_pulls > 0 || scan.dependabot_running > 0 {
-                std::fs::create_dir_all(config.paused_dir.join(org))?;
+                config.pause(
+                    org,
+                    gate::unix_now(),
+                    "unexpected runs or bot pull requests after a first push",
+                )?;
                 gate::save_queue(&config.state_dir, &queue)?;
                 let reason = format!(
                     "{org} paused: {} unexpected workflow runs, {} bot pull requests and {} Dependabot runs still open after the first push to {name}",
@@ -1488,7 +1496,7 @@ fn flush(
                 }
                 // The first line only: the rest is the push's stdout (ref names, a branch called `fix-403`).
                 if blocked(text.lines().next().unwrap_or_default()) {
-                    std::fs::create_dir_all(config.paused_dir.join(org))?;
+                    config.pause(org, now, "a throttling answer to a push")?;
                     gate::save_queue(&config.state_dir, &queue)?;
                     println!(
                         "{}",
@@ -1500,7 +1508,11 @@ fn flush(
         }
     }
     gate::save_queue(&config.state_dir, &queue)?;
-    println!("{}", json!({"flush": report, "executed": execute}));
+    let mut summary = json!({"flush": report, "executed": execute});
+    if !released.is_empty() {
+        summary["released"] = json!(released);
+    }
+    println!("{summary}");
     Ok(())
 }
 
@@ -1525,6 +1537,20 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn the_gate_never_sets_its_own_kill_switch() {
+        // The kill switch is the one hold that waits for a person: no production line of the gate may create or write it.
+        for source in [include_str!("gate.rs"), include_str!("delete.rs")] {
+            let production = source.split("\nmod tests {").next().unwrap();
+            for line in production.lines().filter(|l| l.contains("kill_switch")) {
+                assert!(
+                    !line.contains("create") && !line.contains("write") && !line.contains("File::"),
+                    "the gate must never set the kill switch: {line}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn base64_matches_the_reference_vectors() {

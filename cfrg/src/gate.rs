@@ -7,14 +7,17 @@
 //!
 //! Policy (ORG-MOVE-PLAN section 7): one overall budget per hour and day, one per organisation and
 //! hour, a minimum gap per repository, a daily cap on new repositories and on Actions runs, a reserved
-//! slice for build-relevant repositories (lane `build`) that a bulk fill cannot use, a pause directory
-//! per organisation (written by the flag probe or the first 429) and a kill-switch directory.
+//! slice for build-relevant repositories (lane `build`) that a bulk fill cannot use, a back-off record
+//! per organisation (written by the gate on a throttling answer; it ends by itself after one hourly
+//! window), the probe's reading of an organisation that GitHub hides (a hold that ends when the
+//! organisation reads normal again) and a kill-switch directory (the one hold that only a person lifts).
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 use crate::{sync_hint::SyncHint, Result};
@@ -148,9 +151,11 @@ pub struct Config {
     pub repos: BTreeMap<String, RepoConfig>,
     /// Directory with ledger.jsonl and queue.json.
     pub state_dir: PathBuf,
-    /// `<dir>/<org>` exists = that organisation is paused (flag probe, 429). Never removed by the gate.
+    /// The back-off records: `<dir>/<org>` holds that organisation's writes for one hourly window after the gate wrote it (a
+    /// throttling answer, bot activity on a fresh copy), then it is spent and the gate removes it. The probe's `flags.json`
+    /// lies beside this directory (`<dir>/../flags.json`): an organisation it reads as flagged is held for as long as it does.
     pub paused_dir: PathBuf,
-    /// This directory exists = nothing is written to GitHub at all.
+    /// This directory exists = nothing is written to GitHub at all. Only a person sets and removes it; the gate never does.
     pub kill_switch: PathBuf,
     /// The tag hint to the forge bridge (operating model R45, [`crate::sync_hint`]): after a push that brought a tag to
     /// GitHub, `/hooks/sync` is told about each such tag. Absent = no hint.
@@ -177,6 +182,16 @@ impl Config {
         }
         Ok(config)
     }
+
+    /// Whether writes to `org` are held back at `now` (see [`org_hold`]).
+    pub fn org_paused(&self, org: &str, now: u64) -> bool {
+        org_hold(&self.paused_dir, org, now).is_some()
+    }
+
+    /// Back off from `org` for one hourly window from `now` (see [`pause`]).
+    pub fn pause(&self, org: &str, now: u64, cause: &str) -> Result<()> {
+        pause(&self.paused_dir, org, now, cause)
+    }
 }
 
 /// `org/repo` into its two parts; both must be plain names.
@@ -198,6 +213,143 @@ pub fn split(name: &str) -> Result<(&str, &str)> {
         }
         _ => Err(crate::failure(format!("Not an org/repo name: {name}"))),
     }
+}
+
+/// Seconds since the Unix epoch.
+pub fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// Why an organisation's writes are held back right now. Both holds end by themselves; neither waits for a person (the kill
+/// switch is the one hold a person owns).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "hold", rename_all = "lowercase")]
+pub enum OrgHold {
+    /// GitHub itself reads the organisation as flagged (anonymous page 404, API 200), so a write cannot succeed. Ends when the
+    /// daily probe reads the organisation normal again.
+    Flagged,
+    /// The gate backs off after a throttling answer (or bot activity on a fresh copy) until `until` (Unix seconds): one hourly
+    /// budget window from the answer, counted again from the next one.
+    Backoff { until: u64 },
+}
+
+/// What the gate writes to `<paused_dir>/<org>` when GitHub throttles it. A directory or a file that does not parse is a
+/// record from before this form existed (it was empty and never removed): its age is its modification time.
+#[derive(Debug, Deserialize, Serialize)]
+struct Backoff {
+    since: u64,
+    cause: String,
+}
+
+/// The daily probe's result file, beside the pause folder: `{"<org>": {"state": "flagged" | "normal" | "absent", ...}}`.
+fn flags_path(paused_dir: &Path) -> PathBuf {
+    paused_dir
+        .parent()
+        .unwrap_or_else(|| Path::new(""))
+        .join("flags.json")
+}
+
+/// The organisations the probe last read as flagged. A missing or unreadable file reads as none: the gate then writes, and a
+/// flagged organisation that still takes a write is only slower to be noticed, never blocked for good.
+fn flagged_orgs(paused_dir: &Path) -> Vec<String> {
+    let Ok(text) = fs::read_to_string(flags_path(paused_dir)) else {
+        return Vec::new();
+    };
+    let Ok(serde_json::Value::Object(flags)) = serde_json::from_str(&text) else {
+        return Vec::new();
+    };
+    flags
+        .into_iter()
+        .filter(|(_, row)| row.get("state").and_then(|s| s.as_str()) == Some("flagged"))
+        .map(|(org, _)| org)
+        .collect()
+}
+
+/// When the record at `path` was written: the `since` it carries, else its modification time (a record of the old form).
+fn record_since(path: &Path) -> Option<u64> {
+    let meta = fs::metadata(path).ok()?;
+    if meta.is_file() {
+        if let Some(record) = fs::read_to_string(path)
+            .ok()
+            .and_then(|text| serde_json::from_str::<Backoff>(&text).ok())
+        {
+            return Some(record.since);
+        }
+    }
+    let modified = meta.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
+    Some(modified.as_secs())
+}
+
+/// What holds the writes to `org` at `now`, if anything. Read only: nothing here removes a record.
+pub fn org_hold(paused_dir: &Path, org: &str, now: u64) -> Option<OrgHold> {
+    if flagged_orgs(paused_dir).iter().any(|f| f == org) {
+        return Some(OrgHold::Flagged);
+    }
+    let until = record_since(&paused_dir.join(org))?.saturating_add(HOUR);
+    (now < until).then_some(OrgHold::Backoff { until })
+}
+
+/// Whether the writes to `org` are held back right now.
+pub fn org_paused_now(paused_dir: &Path, org: &str) -> bool {
+    org_hold(paused_dir, org, unix_now()).is_some()
+}
+
+/// Back off from `org`: the record `<paused_dir>/<org>` holds its writes for one hourly window from `now`. A second answer
+/// rewrites the record and starts the window again. It replaces a record of the old form (an empty directory).
+pub fn pause(paused_dir: &Path, org: &str, now: u64, cause: &str) -> Result<()> {
+    fs::create_dir_all(paused_dir)?;
+    let path = paused_dir.join(org);
+    if path.is_dir() {
+        fs::remove_dir(&path)?;
+    }
+    let record = Backoff {
+        since: now,
+        cause: cause.into(),
+    };
+    fs::write(path, serde_json::to_string(&record)?)?;
+    Ok(())
+}
+
+/// Removes the records whose window is over and returns the organisations they held. An organisation that GitHub still reads as
+/// flagged stays held by that reading, not by its record.
+pub fn release_ended(paused_dir: &Path, now: u64) -> Vec<String> {
+    let mut released = Vec::new();
+    for entry in fs::read_dir(paused_dir).into_iter().flatten().flatten() {
+        let path = entry.path();
+        let Some(since) = record_since(&path) else {
+            continue;
+        };
+        if now < since.saturating_add(HOUR) {
+            continue;
+        }
+        let gone = if path.is_dir() {
+            fs::remove_dir(&path)
+        } else {
+            fs::remove_file(&path)
+        };
+        if let (Ok(()), Ok(name)) = (gone, entry.file_name().into_string()) {
+            released.push(name);
+        }
+    }
+    released.sort();
+    released
+}
+
+/// Every organisation that is held back at `now`, with the reason (`cfrg gate status`).
+pub fn holds(paused_dir: &Path, now: u64) -> BTreeMap<String, OrgHold> {
+    let mut names: BTreeSet<String> = fs::read_dir(paused_dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .collect();
+    names.extend(flagged_orgs(paused_dir));
+    names
+        .into_iter()
+        .filter_map(|org| org_hold(paused_dir, &org, now).map(|hold| (org, hold)))
+        .collect()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1311,5 +1463,352 @@ mod tests {
         let held = BTreeMap::from([("o/r".to_string(), again)]);
         save_diverged(dir.path(), &held).unwrap();
         assert_eq!(load_diverged(dir.path()).unwrap(), held);
+    }
+    // ---- every hold ends by itself (the owner's rule: the brake is a speed brake, no hold waits for a person) ----
+
+    /// A pause folder `<root>/paused` with the probe's `flags.json` beside it (written by the caller).
+    fn pause_folder() -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let paused = dir.path().join("paused");
+        fs::create_dir(&paused).unwrap();
+        (dir, paused)
+    }
+
+    fn probe_reads(paused: &Path, rows: &[(&str, &str)]) {
+        let body: serde_json::Map<String, serde_json::Value> = rows
+            .iter()
+            .map(|(org, state)| {
+                (
+                    (*org).to_string(),
+                    serde_json::json!({"state": state, "checked": "2026-12-12T04:10:03Z", "expected": "normal"}),
+                )
+            })
+            .collect();
+        fs::write(
+            paused.parent().unwrap().join("flags.json"),
+            serde_json::Value::Object(body).to_string(),
+        )
+        .unwrap();
+    }
+
+    /// Sets the modification time of a file or directory `age` seconds into the past.
+    fn age(path: &Path, seconds: u64) {
+        let when = SystemTime::now() - std::time::Duration::from_secs(seconds);
+        fs::File::open(path).unwrap().set_modified(when).unwrap();
+    }
+
+    #[test]
+    fn a_back_off_lasts_one_hourly_window_and_ends_by_itself() {
+        let (_dir, paused) = pause_folder();
+        assert_eq!(org_hold(&paused, "o", NOW), None);
+        pause(&paused, "o", NOW, "HTTP 429").unwrap();
+        assert_eq!(
+            org_hold(&paused, "o", NOW + 1),
+            Some(OrgHold::Backoff { until: NOW + HOUR })
+        );
+        assert_eq!(
+            org_hold(&paused, "o", NOW + HOUR - 1),
+            Some(OrgHold::Backoff { until: NOW + HOUR })
+        );
+        assert_eq!(
+            org_hold(&paused, "o", NOW + HOUR),
+            None,
+            "the window is over"
+        );
+        assert_eq!(
+            org_hold(&paused, "other", NOW + 1),
+            None,
+            "one organisation only"
+        );
+        // A second throttling answer starts the window again.
+        pause(&paused, "o", NOW + 100, "HTTP 403").unwrap();
+        assert_eq!(
+            org_hold(&paused, "o", NOW + HOUR),
+            Some(OrgHold::Backoff {
+                until: NOW + 100 + HOUR
+            })
+        );
+        assert_eq!(org_hold(&paused, "o", NOW + 100 + HOUR), None);
+    }
+
+    #[test]
+    fn a_spent_record_is_removed_and_a_live_one_stays() {
+        let (_dir, paused) = pause_folder();
+        pause(&paused, "spent", NOW, "HTTP 429").unwrap();
+        pause(&paused, "live", NOW + HOUR, "HTTP 429").unwrap();
+        assert_eq!(release_ended(&paused, NOW + HOUR), ["spent"]);
+        assert!(!paused.join("spent").exists());
+        assert!(paused.join("live").exists());
+        assert!(
+            release_ended(&paused, NOW + HOUR).is_empty(),
+            "nothing twice"
+        );
+        assert_eq!(release_ended(&paused, NOW + 2 * HOUR), ["live"]);
+    }
+
+    #[test]
+    fn a_record_of_the_old_form_ends_like_a_new_one() {
+        // Until now a pause was an empty directory that nothing removed; one older than its cause must not hold anything.
+        let (_dir, paused) = pause_folder();
+        fs::create_dir(paused.join("old")).unwrap();
+        fs::create_dir(paused.join("fresh")).unwrap();
+        fs::write(paused.join("touched"), "").unwrap();
+        age(&paused.join("old"), 3 * HOUR);
+        age(&paused.join("touched"), 3 * HOUR);
+        let now = unix_now();
+        assert_eq!(org_hold(&paused, "old", now), None);
+        assert_eq!(org_hold(&paused, "touched", now), None);
+        assert!(matches!(
+            org_hold(&paused, "fresh", now),
+            Some(OrgHold::Backoff { .. })
+        ));
+        assert_eq!(release_ended(&paused, now), ["old", "touched"]);
+        assert!(!paused.join("old").exists() && paused.join("fresh").exists());
+        // The throttling answer replaces an old-form directory by a record.
+        pause(&paused, "fresh", now, "HTTP 429").unwrap();
+        assert!(paused.join("fresh").is_file());
+    }
+
+    #[test]
+    fn an_organisation_github_reads_as_flagged_is_held_until_it_reads_normal() {
+        let (_dir, paused) = pause_folder();
+        // No probe result at all: nothing is held (the gate writes; a throttle would back it off).
+        assert_eq!(org_hold(&paused, "o", NOW), None);
+        probe_reads(&paused, &[("o", "flagged"), ("p", "normal")]);
+        assert_eq!(org_hold(&paused, "o", NOW), Some(OrgHold::Flagged));
+        assert_eq!(
+            org_hold(&paused, "o", NOW + 400 * DAY),
+            Some(OrgHold::Flagged)
+        );
+        assert_eq!(org_hold(&paused, "p", NOW), None, "one organisation only");
+        // The probe reads it normal again: the same call ends the hold, nobody removes anything.
+        probe_reads(&paused, &[("o", "normal"), ("p", "normal")]);
+        assert_eq!(org_hold(&paused, "o", NOW), None);
+        // Other readings hold nothing, and neither does a file that does not parse.
+        probe_reads(&paused, &[("o", "absent")]);
+        assert_eq!(org_hold(&paused, "o", NOW), None);
+        fs::write(paused.parent().unwrap().join("flags.json"), "{not json").unwrap();
+        assert_eq!(org_hold(&paused, "o", NOW), None);
+    }
+
+    #[test]
+    fn a_flagged_organisation_is_not_held_by_an_old_record_after_it_reads_normal() {
+        // The five records the flag probe wrote on the old form belong to organisations GitHub hides: the reading holds them, and
+        // the day it reads normal the leftover directory holds nothing.
+        let (_dir, paused) = pause_folder();
+        fs::create_dir(paused.join("o")).unwrap();
+        age(&paused.join("o"), 30 * 24 * HOUR);
+        probe_reads(&paused, &[("o", "flagged")]);
+        let now = unix_now();
+        assert_eq!(org_hold(&paused, "o", now), Some(OrgHold::Flagged));
+        assert_eq!(
+            release_ended(&paused, now),
+            ["o"],
+            "the leftover record goes"
+        );
+        assert_eq!(
+            org_hold(&paused, "o", now),
+            Some(OrgHold::Flagged),
+            "the reading still holds"
+        );
+        probe_reads(&paused, &[("o", "normal")]);
+        assert_eq!(org_hold(&paused, "o", now), None);
+    }
+
+    #[test]
+    fn the_holds_list_names_what_is_held_and_why() {
+        let (_dir, paused) = pause_folder();
+        probe_reads(&paused, &[("hidden", "flagged"), ("fine", "normal")]);
+        pause(&paused, "slow", NOW, "HTTP 429").unwrap();
+        pause(&paused, "spent", NOW - 2 * HOUR, "HTTP 429").unwrap();
+        let held = holds(&paused, NOW + 10);
+        assert_eq!(
+            held,
+            BTreeMap::from([
+                ("hidden".to_string(), OrgHold::Flagged),
+                ("slow".to_string(), OrgHold::Backoff { until: NOW + HOUR }),
+            ])
+        );
+        let text = serde_json::to_value(&held).unwrap();
+        assert_eq!(text["hidden"]["hold"], "flagged");
+        assert_eq!(text["slow"]["until"], NOW + HOUR);
+    }
+
+    #[test]
+    fn a_configured_gate_asks_the_same_question() {
+        let (dir, paused) = pause_folder();
+        let config = Config {
+            budgets: Budgets::default(),
+            repos: BTreeMap::new(),
+            state_dir: dir.path().join("state"),
+            paused_dir: paused,
+            kill_switch: dir.path().join("kill"),
+            quiet_fill: true,
+            hold_tags: false,
+            max_prune: 10,
+            sync_hint: None,
+        };
+        assert!(!config.org_paused("o", NOW));
+        config.pause("o", NOW, "HTTP 429").unwrap();
+        assert!(config.org_paused("o", NOW + 1));
+        assert!(!config.org_paused("o", NOW + HOUR));
+    }
+
+    /// Every budget hold ends when its own window ends, with no step by anybody: the verdict is a function of the ledger and the clock.
+    #[test]
+    fn every_budget_hold_ends_when_its_window_ends() {
+        let t = NOW;
+        let entry = |kind, org: &str, repo: &str, lane| Entry {
+            ts: t,
+            kind,
+            org: org.into(),
+            repo: repo.into(),
+            lane,
+        };
+        let spread = |kind, count: u64, orgs: u64, lane| -> Vec<Entry> {
+            (0..count)
+                .map(|i| entry(kind, &format!("o{}", i % orgs), &format!("r{i}"), lane))
+                .collect()
+        };
+        let at = |ledger: &[Entry], now: u64, lane, org: &str, repo: &str, kind| {
+            let world = World {
+                now,
+                ledger,
+                kill_switch_set: false,
+                org_paused: false,
+            };
+            decide(&Budgets::default(), &world, lane, org, repo, kind)
+        };
+        // (what is used, who asks, the hold, the moment it ends)
+        type Case = (
+            &'static str,
+            Vec<Entry>,
+            Lane,
+            &'static str,
+            &'static str,
+            Kind,
+            Deny,
+            u64,
+        );
+        let cases: Vec<Case> = vec![
+            (
+                "repository gap",
+                vec![entry(Kind::Push, "o", "r", Lane::Bulk)],
+                Lane::Bulk,
+                "o",
+                "r",
+                Kind::Push,
+                Deny::RepoGap { wait: 599 },
+                t + 600,
+            ),
+            (
+                "organisation hourly",
+                spread(Kind::Push, 8, 1, Lane::Bulk),
+                Lane::Bulk,
+                "o0",
+                "new",
+                Kind::Push,
+                Deny::OrgHourly,
+                t + HOUR,
+            ),
+            (
+                "overall hourly",
+                spread(Kind::Push, 14, 7, Lane::Bulk),
+                Lane::Bulk,
+                "x",
+                "new",
+                Kind::Push,
+                Deny::OverallHourly,
+                t + HOUR,
+            ),
+            (
+                "overall daily",
+                spread(Kind::Push, 90, 90, Lane::Bulk),
+                Lane::Bulk,
+                "x",
+                "new",
+                Kind::Push,
+                Deny::OverallDaily,
+                t + DAY,
+            ),
+            (
+                "creation gap",
+                vec![entry(Kind::Create, "o", "r", Lane::Bulk)],
+                Lane::Bulk,
+                "p",
+                "new",
+                Kind::Create,
+                Deny::CreateGap { wait: 299 },
+                t + 300,
+            ),
+            (
+                "creations per organisation and day",
+                spread(Kind::Create, 3, 1, Lane::Bulk),
+                Lane::Bulk,
+                "o0",
+                "new",
+                Kind::Create,
+                Deny::NewReposOrgDaily,
+                t + DAY,
+            ),
+            (
+                "creations per day",
+                spread(Kind::Create, 6, 6, Lane::Bulk),
+                Lane::Bulk,
+                "x",
+                "new",
+                Kind::Create,
+                Deny::NewReposDaily,
+                t + DAY,
+            ),
+            (
+                "Actions runs per day",
+                spread(Kind::ActionsRun, 30, 5, Lane::Build),
+                Lane::Build,
+                "o0",
+                "r",
+                Kind::ActionsRun,
+                Deny::ActionsDaily,
+                t + DAY,
+            ),
+            (
+                "deletion gap",
+                vec![entry(Kind::Delete, "o", "r", Lane::Bulk)],
+                Lane::Bulk,
+                "p",
+                "x",
+                Kind::Delete,
+                Deny::DeleteGap { wait: 599 },
+                t + 600,
+            ),
+            (
+                "deletions per day",
+                spread(Kind::Delete, 6, 6, Lane::Bulk),
+                Lane::Bulk,
+                "x",
+                "y",
+                Kind::Delete,
+                Deny::DeleteDaily,
+                t + DAY,
+            ),
+        ];
+        for (name, ledger, lane, org, repo, kind, hold, ends) in cases {
+            // a daily hold is read after the gap and hourly windows (those have ended by then), so the day is what is left
+            let held_at = if ends == t + DAY { t + HOUR + 1 } else { t + 1 };
+            assert_eq!(
+                at(&ledger, held_at, lane, org, repo, kind),
+                Err(hold),
+                "{name} holds"
+            );
+            assert!(
+                at(&ledger, ends - 1, lane, org, repo, kind).is_err(),
+                "{name} still holds one second before its window ends"
+            );
+            assert_eq!(
+                at(&ledger, ends, lane, org, repo, kind),
+                Ok(()),
+                "{name} ends by itself when its window does"
+            );
+        }
     }
 }

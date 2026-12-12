@@ -245,7 +245,7 @@ Writes are paced like every other native mutation (default twelve seconds apart)
 fields travel in one request, an archived copy is unarchived first and archived last, and one
 run writes to at most `--max-writes` copies (default 20). GitHub writes also honour the write
 gate's files: `--github-kill-switch DIR` (no GitHub copy is written while it exists) and
-`--github-paused-dir DIR` (`DIR/<org>` pauses that organisation); an `--apply` that reaches
+`--github-paused-dir DIR` (`DIR/<org>` is the gate's back-off record, spent after one hourly window, and `DIR/../flags.json` the flag probe's reading: an organisation read as flagged waits until it reads normal; see [gate](gate.md)); an `--apply` that reaches
 GitHub refuses to start without both. The first 401, 402, 403,
 429 or server error of a copy's forge stops that forge for the rest of the run (no retry,
 the window is recorded in the state); a failed read of the Forgejo primary fails its row only. The report carries `totals` and `by_organisation` counts per

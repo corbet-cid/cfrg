@@ -6,6 +6,14 @@ All notable changes are recorded here. The format follows
 
 ## [Unreleased]
 
+### Changed
+- The GitHub write gate holds no organisation for good. The pause record that the gate (and the flag probe) wrote and that only a
+  person removed is now a back-off that lasts one hourly budget window and is removed by the next executing flush; an
+  organisation the daily probe reads as `flagged` is skipped while it reads so and written to again as soon as it reads `normal`
+  (`flags.json` beside the pause folder). A record of the old form counts from its modification time. `status` lists `holds` with
+  the reason and the end of each window. The kill switch stays the one hold that only a person sets and removes
+  ([gate](docs/gate.md)). The settings, wiki and transfer writes of `cfrg native` ask the same question.
+
 ### Added
 - Adapter capability `transfer`: a namespace change of a destination is moved by `plan` (`transfer-planned`) and
   `reconcile --apply` (`transferred`) instead of being reported `rename-blocked`. GitLab uses the project transfer, GitHub the
