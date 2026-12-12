@@ -14,6 +14,8 @@ All notable changes are recorded here. The format follows
   `hook_commands.replicate`; `/hooks/rebasered` (`action_run_success`, or a `push` to the default branch) runs
   `hook_commands.rebasered` with `OWNER/REPO`, one key per repository. Both run on a third worker of their own, so a
   command that waits for a cluster Job never delays a copy.
+- `cfrg-serve`: `/hooks/store` (`package`, action `created`; one coalesced key) runs `hook_commands.store` on the same
+  worker: the copy of the forge's package objects on publication instead of at the next scheduled run.
 
 ## [0.4.0]
 
