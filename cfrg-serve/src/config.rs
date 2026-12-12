@@ -31,6 +31,11 @@ pub struct Config {
     /// A hook whose key is absent answers 503.
     #[serde(default)]
     pub hook_commands: BTreeMap<String, Vec<String>>,
+    /// Hook command keys queued ONCE when the service starts, with no arguments (the key's whole scope: `copy` = every
+    /// repository). The catch-up for events sent while the service was down: Forgejo never retries a delivery.
+    /// A key `hook_commands` does not configure is logged and skipped.
+    #[serde(default)]
+    pub start_commands: Vec<String>,
     /// The in-process relay (cfrg-relay): its configuration, the placement and the credentials directory.
     pub relay: Option<RelayConfig>,
     #[serde(default)]
