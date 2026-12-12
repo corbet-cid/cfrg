@@ -6,6 +6,14 @@ All notable changes are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.4.0]
+
+### Added
+- `renames` in the gate configuration: `cfrg gate flush --execute` renames the listed GitHub copies first, at the creation
+  pace (one per creation gap), with the reads and stops of `cfrg gate rename`. When every row of a batch is finished, the flush
+  writes `rename-batch-done` with the batch name once into the gate's event log and posts it once to the optional
+  `notice_url`. A dry flush lists the due rows without asking GitHub.
+
 ## [0.3.1]
 
 ### Fixed

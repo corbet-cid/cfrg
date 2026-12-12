@@ -11,7 +11,9 @@ use cfrg::{
     gate::{self, Config, Entry, Kind, Ledger},
     Result,
 };
+use cfrg::{process::Runner, Environment};
 use serde_json::{json, Value};
+use std::{collections::BTreeMap, time::Duration};
 
 /// What the two reads (the old name, the new name) allow.
 #[derive(Debug, PartialEq, Eq)]
@@ -57,6 +59,146 @@ fn plain_name(name: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
 }
 
+/// What one rename step came to.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Step {
+    /// Nothing left to do for this row: renamed now (`written`), carried the new name already, or has no copy at all.
+    Done {
+        verdict: &'static str,
+        written: bool,
+    },
+    /// The reads allow the rename, but this is a dry run.
+    Would,
+    /// The gate denies it now (budget, gap, pace, kill switch); `stop` = nothing else may be written in this run.
+    Held { verdict: String, stop: bool },
+    /// The reads forbid any write; a person decides.
+    Refused(&'static str),
+}
+
+/// One rename, under a state lock the caller holds: reads, gate decision, ledger entry, PATCH. `entries` is the caller's view
+/// of the ledger and gets the new entry, so a later decision in the same run sees it.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn step(
+    config: &Config,
+    api: &str,
+    token: &str,
+    ledger: &Ledger,
+    entries: &mut Vec<Entry>,
+    name: &str,
+    to: &str,
+    execute: bool,
+) -> Result<Step> {
+    let (org, old_name) = gate::split(name)?;
+    let now = now();
+    let deny = |entries: &[Entry]| {
+        let world = gate::World {
+            now,
+            ledger: entries,
+            kill_switch_set: config.kill_switch.exists(),
+            pace: config.pace(now),
+        };
+        gate::decide(
+            &config.budgets,
+            &world,
+            gate::Lane::Bulk,
+            org,
+            old_name,
+            Kind::Rename,
+        )
+        .err()
+    };
+    // The pace and the kill switch stop even the reads: a stopped gate asks GitHub nothing.
+    if config.kill_switch.exists() || config.pace(now).wait_until > now {
+        let verdict = deny(entries).map_or_else(|| "stopped".to_string(), |d| d.text());
+        return Ok(Step::Held {
+            verdict,
+            stop: true,
+        });
+    }
+    // Reads happen in the dry run as well: a dry run that cannot verify says nothing.
+    let old_answer = github(
+        config,
+        org,
+        api,
+        token,
+        "GET",
+        &format!("/repos/{org}/{old_name}"),
+        None,
+    )?;
+    let new_answer = github(
+        config,
+        org,
+        api,
+        token,
+        "GET",
+        &format!("/repos/{org}/{to}"),
+        None,
+    )?;
+    match classify(&old_answer, &new_answer, org, old_name) {
+        Plan::AlreadyRenamed => Ok(Step::Done {
+            verdict: "already renamed",
+            written: false,
+        }),
+        Plan::Absent => Ok(Step::Done {
+            verdict: "no GitHub copy under either name",
+            written: false,
+        }),
+        Plan::Refused(why) => Ok(Step::Refused(why)),
+        Plan::Rename => {
+            if let Some(d) = deny(entries) {
+                return Ok(Step::Held {
+                    stop: d == gate::Deny::KillSwitch,
+                    verdict: d.text(),
+                });
+            }
+            if !execute {
+                return Ok(Step::Would);
+            }
+            // Count first: a crash between this line and the call can only over-count.
+            let entry = Entry {
+                ts: now,
+                kind: Kind::Rename,
+                org: org.into(),
+                repo: old_name.into(),
+                lane: gate::Lane::Bulk,
+            };
+            ledger.append(&entry)?;
+            entries.push(entry);
+            let answer = github(
+                config,
+                org,
+                api,
+                token,
+                "PATCH",
+                &format!("/repos/{org}/{old_name}"),
+                Some(&json!({"name": to})),
+            )?;
+            let renamed: Value = serde_json::from_slice(&answer.body).unwrap_or(Value::Null);
+            let now_named = renamed.get("name").and_then(Value::as_str) == Some(to);
+            if answer.status != 200 || !now_named {
+                return Err(failure(format!(
+                    "GitHub API HTTP {} renaming {name} to {to}",
+                    answer.status
+                )));
+            }
+            Ok(Step::Done {
+                verdict: "renamed",
+                written: true,
+            })
+        }
+    }
+}
+
+/// The checked credential from `token_env`.
+pub(crate) fn credential(token_env: &str, what: &str) -> Result<String> {
+    let token =
+        std::env::var(token_env).map_err(|_| failure(format!("{token_env} is not set; {what}")))?;
+    if token.is_empty() || !token.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err(failure("Invalid credential format"));
+    }
+    Ok(token)
+}
+
 pub fn rename_repo(
     config: &Config,
     token_env: &str,
@@ -79,136 +221,200 @@ pub fn rename_repo(
         )));
     }
     let api = api_base(api)?;
-    let now = now();
     let _lock = gate::StateLock::acquire(&config.state_dir)?;
     let ledger = Ledger::new(&config.state_dir);
-    let entries = ledger.load(now)?;
-    let world = gate::World {
-        now,
-        ledger: &entries,
-        kill_switch_set: config.kill_switch.exists(),
-        pace: config.pace(now),
+    let mut entries = ledger.load(now())?;
+    let stopped = config.kill_switch.exists() || config.pace(now()).wait_until > now();
+    let token = if stopped {
+        String::new()
+    } else {
+        credential(token_env, "nothing can be verified or renamed")?
     };
-    // The pace and the kill switch stop even the reads: a stopped gate asks GitHub nothing.
-    if world.kill_switch_set || world.pace.wait_until > now {
-        let deny = gate::decide(
-            &config.budgets,
-            &world,
-            gate::Lane::Bulk,
-            org,
-            old_name,
-            Kind::Rename,
-        )
-        .expect_err("a stopped gate denies");
-        println!(
-            "{}",
-            json!({"repo": name, "to": to, "verdict": deny.text()})
-        );
-        return Err(failure(deny.text()));
-    }
-    let token = std::env::var(token_env).map_err(|_| {
-        failure(format!(
-            "{token_env} is not set; nothing can be verified or renamed"
-        ))
-    })?;
-    if token.is_empty() || !token.bytes().all(|b| b.is_ascii_graphic()) {
-        return Err(failure("Invalid credential format"));
-    }
-    // Reads happen in the dry run as well: a dry run that cannot verify says nothing.
-    let old_answer = github(
+    let (line, error) = match step(
         config,
-        org,
         &api,
         &token,
-        "GET",
-        &format!("/repos/{org}/{old_name}"),
-        None,
-    )?;
-    let new_answer = github(
-        config,
-        org,
-        &api,
-        &token,
-        "GET",
-        &format!("/repos/{org}/{to}"),
-        None,
-    )?;
-    match classify(&old_answer, &new_answer, org, old_name) {
-        Plan::AlreadyRenamed => {
-            println!(
-                "{}",
-                json!({"repo": name, "to": to, "verdict": "already renamed", "written": false})
-            );
-            Ok(())
+        &ledger,
+        &mut entries,
+        name,
+        to,
+        execute,
+    )? {
+        Step::Done { verdict, written } => (
+            json!({"repo": name, "to": to, "verdict": verdict, "written": written}),
+            None,
+        ),
+        Step::Would => (
+            json!({"repo": name, "to": to, "verdict": "would rename", "written": false}),
+            None,
+        ),
+        Step::Held { verdict, .. } => (
+            json!({"repo": name, "to": to, "verdict": verdict}),
+            Some(verdict),
+        ),
+        Step::Refused(why) => (
+            json!({"repo": name, "to": to, "verdict": "refused", "reason": why}),
+            Some(why.to_string()),
+        ),
+    };
+    println!("{line}");
+    match error {
+        Some(e) => Err(failure(e)),
+        None => Ok(()),
+    }
+}
+
+/// The rename rows of the gate configuration that a flush has finished, by `from` (`<state_dir>/renames.json`).
+fn load_done(config: &Config) -> Result<BTreeMap<String, String>> {
+    match std::fs::read_to_string(config.state_dir.join("renames.json")) {
+        Ok(text) => Ok(serde_json::from_str(&text)?),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn save_done(config: &Config, done: &BTreeMap<String, String>) -> Result<()> {
+    let path = config.state_dir.join("renames.json");
+    let tmp = config.state_dir.join("renames.json.new");
+    std::fs::create_dir_all(&config.state_dir)?;
+    std::fs::write(&tmp, serde_json::to_string_pretty(done)? + "\n")?;
+    std::fs::rename(tmp, path)?;
+    Ok(())
+}
+
+/// Whether the event log already holds the end of `batch`.
+fn batch_recorded(log: &str, batch: &str) -> bool {
+    log.lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .any(|v| v["event"] == "rename-batch-done" && v["batch"] == batch)
+}
+
+/// One plain-text POST to the notice URL; the HTTP status, or the error as text. Never fails the flush.
+fn notice(url: &str, text: &str) -> Value {
+    let args: Vec<String> = [
+        "curl",
+        "--disable",
+        "--silent",
+        "--globoff",
+        "--proto",
+        "=https",
+        "--connect-timeout",
+        "10",
+        "--max-time",
+        "30",
+        "--dump-header",
+        "/dev/null",
+        "--output",
+        "/dev/null",
+        "--write-out",
+        "%{http_code}",
+        "--request",
+        "POST",
+        "--data-binary",
+        text,
+        "--url",
+        url,
+    ]
+    .map(String::from)
+    .to_vec();
+    let environment: Environment = std::env::vars_os().collect();
+    match Runner::new(".".into(), environment, Duration::from_secs(45)).and_then(|r| {
+        r.with_stderr_events()
+            .without_child_stderr()
+            .run(&args, true)
+    }) {
+        Ok(out) => json!({"status": out.trim()}),
+        Err(e) => json!({"error": e.to_string()}),
+    }
+}
+
+/// The renames phase of `cfrg gate flush` (runs before creations and pushes, under the flush's state lock). Without a
+/// credential (a dry flush) the due rows are only listed. Returns the report rows and whether the whole flush must stop (the
+/// kill switch or GitHub's wait).
+pub(crate) fn flush_renames(
+    config: &Config,
+    api: &str,
+    token: Option<&str>,
+    ledger: &Ledger,
+    entries: &mut Vec<Entry>,
+) -> Result<(Vec<Value>, bool)> {
+    let mut report = Vec::new();
+    if config.renames.is_empty() {
+        return Ok((report, false));
+    }
+    let mut done = load_done(config)?;
+    let listed = done.len();
+    done.retain(|from, _| config.renames.iter().any(|r| &r.from == from));
+    let mut changed = done.len() != listed;
+    let mut stop_all = false;
+    for row in &config.renames {
+        if done.contains_key(&row.from) {
+            continue;
         }
-        Plan::Absent => {
-            println!(
-                "{}",
-                json!({"repo": name, "to": to, "verdict": "no GitHub copy under either name", "written": false})
-            );
-            Ok(())
-        }
-        Plan::Refused(why) => {
-            println!(
-                "{}",
-                json!({"repo": name, "to": to, "verdict": "refused", "reason": why})
-            );
-            Err(failure(why))
-        }
-        Plan::Rename => {
-            if let Err(deny) = gate::decide(
-                &config.budgets,
-                &world,
-                gate::Lane::Bulk,
-                org,
-                old_name,
-                Kind::Rename,
-            ) {
-                println!(
-                    "{}",
-                    json!({"repo": name, "to": to, "verdict": deny.text()})
-                );
-                return Err(failure(deny.text()));
+        let Some(token) = token else {
+            report.push(json!({"rename": row.from, "to": row.to, "batch": row.batch, "verdict": "due (dry run: nothing read)"}));
+            continue;
+        };
+        let (_, to) = gate::split(&row.to)?;
+        match step(config, api, token, ledger, entries, &row.from, to, true) {
+            Ok(Step::Done { verdict, written }) => {
+                done.insert(row.from.clone(), verdict.into());
+                changed = true;
+                report.push(json!({"rename": row.from, "to": row.to, "batch": row.batch, "verdict": verdict, "written": written}));
             }
-            if !execute {
-                println!(
-                    "{}",
-                    json!({"repo": name, "to": to, "verdict": "would rename", "written": false})
-                );
-                return Ok(());
+            Ok(Step::Would) => unreachable!("an executing step never answers would"),
+            Ok(Step::Held { verdict, stop }) => {
+                // The creation gap or a budget: the rest waits for the next flush; the kill switch and GitHub's wait stop it all.
+                report.push(json!({"rename": row.from, "to": row.to, "batch": row.batch, "verdict": format!("rename held: {verdict}")}));
+                stop_all = stop;
+                break;
             }
-            // Count first: a crash between this line and the call can only over-count.
-            ledger.append(&Entry {
-                ts: now,
-                kind: Kind::Rename,
-                org: org.into(),
-                repo: old_name.into(),
-                lane: gate::Lane::Bulk,
-            })?;
-            let answer = github(
-                config,
-                org,
-                &api,
-                &token,
-                "PATCH",
-                &format!("/repos/{org}/{old_name}"),
-                Some(&json!({"name": to})),
-            )?;
-            let renamed: Value = serde_json::from_slice(&answer.body).unwrap_or(Value::Null);
-            let now_named = renamed.get("name").and_then(Value::as_str) == Some(to);
-            if answer.status != 200 || !now_named {
-                return Err(failure(format!(
-                    "GitHub API HTTP {} renaming {name} to {to}",
-                    answer.status
-                )));
+            Ok(Step::Refused(why)) => {
+                report.push(json!({"rename": row.from, "to": row.to, "batch": row.batch, "verdict": "rename refused", "reason": why}));
             }
-            println!(
-                "{}",
-                json!({"repo": name, "to": to, "verdict": "renamed", "written": true})
-            );
-            Ok(())
+            Err(e) => {
+                report.push(json!({"rename": row.from, "to": row.to, "batch": row.batch, "verdict": "rename failed", "error": e.to_string()}));
+                break;
+            }
         }
     }
+    if changed {
+        save_done(config, &done)?;
+    }
+    if token.is_none() {
+        return Ok((report, stop_all));
+    }
+    let log_path = config.events_log();
+    let mut log = std::fs::read_to_string(&log_path).unwrap_or_default();
+    let mut batches: Vec<&str> = config.renames.iter().map(|r| r.batch.as_str()).collect();
+    batches.dedup();
+    for batch in batches {
+        let rows: Vec<&gate::Rename> = config.renames.iter().filter(|r| r.batch == batch).collect();
+        if !rows.iter().all(|r| done.contains_key(&r.from)) || batch_recorded(&log, batch) {
+            continue;
+        }
+        let event = json!({"event": "rename-batch-done", "batch": batch, "at": now(),
+                           "repositories": rows.iter().map(|r| json!({"from": r.from, "to": r.to, "verdict": done[&r.from]})).collect::<Vec<_>>()});
+        let line = format!("{event}\n");
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_path)?;
+        std::io::Write::write_all(&mut file, line.as_bytes())?;
+        log.push_str(&line);
+        let mut row = json!({"event": "rename-batch-done", "batch": batch});
+        if let Some(url) = &config.notice_url {
+            row["notice"] = notice(
+                url,
+                &format!(
+                    "GitHub rename batch {batch} is complete ({} repositories)",
+                    rows.len()
+                ),
+            );
+        }
+        report.push(row);
+    }
+    Ok((report, stop_all))
 }
 
 #[cfg(test)]

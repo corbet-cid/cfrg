@@ -58,3 +58,20 @@ already, or whose old name only redirects, is reported `already renamed` and lef
 is reported and left to the gate's creation. `cfrg gate status` shows `renamed` beside `created`.
 
 Rename the GitHub copy before the gate configuration lists the new name; otherwise the next flush creates a new copy.
+
+### Renames the gate takes by itself: `renames` in the gate configuration
+
+```json
+"renames": [{"from": "org/old", "to": "org/new", "batch": "A2"}],
+"notice_url": "https://<ntfy>/<topic>"
+```
+
+`cfrg gate flush --execute` takes the due rows FIRST, before it creates or pushes anything, with the same reads, budgets, gap
+and stops as `cfrg gate rename --execute`; with the creation gap that is at most one rename per flush. A row that is renamed,
+already renamed or has no copy is finished (`<state_dir>/renames.json`) and never read again; a refused row (archived copy, the
+new name taken) is reported on every flush and waits for a person. When every row of a batch is finished, the flush appends
+`{"event": "rename-batch-done", "batch": "<batch>", ...}` to the gate's event log (`<paused_dir>/../events.log`, beside
+`flags.json`) and posts one plain-text line to `notice_url` (optional, `https://` only); both happen once per batch. A dry
+flush lists the due rows and asks GitHub nothing; the kill switch or GitHub's wait ends the whole flush. `from` and `to` stay
+in one organisation; `batch` is letters and digits. The Forgejo rename and everything after it stay with a person (or a
+worker woken by the event).

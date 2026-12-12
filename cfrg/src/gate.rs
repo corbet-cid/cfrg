@@ -194,6 +194,26 @@ pub struct Config {
     /// GitHub, `/hooks/sync` is told about each such tag. Absent = no hint.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sync_hint: Option<SyncHint>,
+    /// GitHub copies to rename (their Forgejo primaries are renamed after them, by a person): `cfrg gate flush` takes these
+    /// FIRST, one per flush at the creation pace, before it creates or pushes anything. When every row of a batch is done, the
+    /// flush writes the event `rename-batch-done` once into the gate's event log (`<paused_dir>/../events.log`) and posts it
+    /// once to `notice_url`. Empty = nothing to rename.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub renames: Vec<Rename>,
+    /// Optional `https://` URL that receives one plain-text POST per finished rename batch (an ntfy topic). Absent = the event
+    /// log only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notice_url: Option<String>,
+}
+
+/// One GitHub copy to rename: `from` and `to` are `org/repo` in the same organisation; `batch` groups the rows whose end is
+/// one event.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Rename {
+    pub from: String,
+    pub to: String,
+    pub batch: String,
 }
 
 fn quiet_fill_default() -> bool {
@@ -213,12 +233,41 @@ impl Config {
         if let Some(hint) = &config.sync_hint {
             hint.validate()?;
         }
+        for row in &config.renames {
+            let (from_org, from_repo) = split(&row.from)?;
+            let (to_org, to_repo) = split(&row.to)?;
+            if from_org != to_org || from_repo.eq_ignore_ascii_case(to_repo) {
+                return Err(crate::failure(format!(
+                    "renames: {} -> {} must stay in its organisation and change the name",
+                    row.from, row.to
+                )));
+            }
+            if row.batch.is_empty() || !row.batch.bytes().all(|b| b.is_ascii_alphanumeric()) {
+                return Err(crate::failure(format!(
+                    "renames: batch '{}' must be letters and digits",
+                    row.batch
+                )));
+            }
+        }
+        if let Some(url) = &config.notice_url {
+            if !url.starts_with("https://") || url.chars().any(char::is_whitespace) {
+                return Err(crate::failure("notice_url must be an https:// URL"));
+            }
+        }
         Ok(config)
     }
 
     /// The pace at `now`: GitHub's wait and the halvings of the last hour (see [`load_pace`]).
     pub fn pace(&self, now: u64) -> Pace {
         load_pace(&self.paused_dir, now)
+    }
+
+    /// The gate's event log, beside `flags.json` (`<paused_dir>/../events.log`); the flag probe writes to it too.
+    pub fn events_log(&self) -> PathBuf {
+        self.paused_dir
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join("events.log")
     }
 
     /// Writes down that GitHub asked for `wait` seconds at `now` (see [`record_rate_limit`]).
@@ -1271,6 +1320,8 @@ mod tests {
             hold_tags: false,
             max_prune: 10,
             sync_hint: None,
+            renames: Vec::new(),
+            notice_url: None,
         };
         let mut queue = Vec::new();
         enqueue(&mut queue, "o/bulk-new", 30);
@@ -1808,6 +1859,8 @@ mod tests {
             paused_dir: paused,
             kill_switch: "/k".into(),
             sync_hint: None,
+            renames: Vec::new(),
+            notice_url: None,
         };
         assert_eq!(config.pace(NOW), Pace::default());
         config.record_rate_limit(NOW, 120, "HTTP 403").unwrap();

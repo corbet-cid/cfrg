@@ -344,7 +344,7 @@ dependencies = [
 
 [[package]]
 name = "cfrg"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "clap",
  "cqlt",
@@ -366,7 +366,7 @@ dependencies = [
 
 [[package]]
 name = "cfrg-cli"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "cbkt",
  "cfgj",
@@ -385,7 +385,7 @@ dependencies = [
 
 [[package]]
 name = "cfrg-relay"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "cfgj",
  "cfrg",
@@ -398,7 +398,7 @@ dependencies = [
 
 [[package]]
 name = "cfrg-serve"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -516,7 +516,7 @@ checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 
 [[package]]
 name = "clmr"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "serde",
  "serde_json",

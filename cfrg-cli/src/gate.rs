@@ -1115,6 +1115,11 @@ fn flush(
         gate::save_diverged(&config.state_dir, &diverged)?;
     }
     let mut report = Vec::new();
+    // Due renames first (their pace is the creations'): a copy must carry its new name before anything else is written.
+    let (renamed, stop) =
+        crate::github_rename::flush_renames(config, &api, token.as_deref(), &ledger, &mut entries)?;
+    report.extend(renamed);
+    let order = if stop { Vec::new() } else { order };
     for Queued { repo: name, .. } in order {
         let (org, repo) = gate::split(&name)?;
         let Some(entry) = config.repos.get(&name) else {
