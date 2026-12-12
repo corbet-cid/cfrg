@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+# forge-job-log <owner/repo> <run-number|task-id> [job-name]
+# Print the decompressed log of one Forgejo Actions job (works for private repositories). Read-only; prints no credential.
+#   run-number  the number shown in the run's URL (…/actions/runs/N); with several jobs, give the job name (default: the only job, else an error lists them)
+#   task-id     the 8-digit task id (e.g. 10351500), used as is when it is not a run number of the repository
+# How: the API has no log route, so the log object is read from Forgejo's S3 log store INSIDE the forgejo pod (kubectl exec), where the store credential lives;
+# only the decompressed log text leaves the pod. A forge API read token (one value of a sops file) is used just to map run -> task.
+# Settings (all required): FORGE_API (https://<forge>/api/v1), FORGE_KUBE_CONTEXT (kubectl context of the forge's cluster),
+# FORGE_TOKEN_SOPS (sops file holding the read token under the key api_token).
+set -euo pipefail
+repo=${1:?usage: forge-job-log <owner/repo> <run-number|task-id> [job-name]}
+ref=${2:?usage: forge-job-log <owner/repo> <run-number|task-id> [job-name]}
+job=${3:-}
+case $repo in */*) ;; *) echo "forge-job-log: the repository is owner/repo" >&2; exit 2 ;; esac
+case $ref in '' | *[!0-9]*) echo "forge-job-log: run-number or task-id must be a number" >&2; exit 2 ;; esac
+api=${FORGE_API:?forge-job-log: set FORGE_API (https://<forge>/api/v1)}
+ctx=${FORGE_KUBE_CONTEXT:?forge-job-log: set FORGE_KUBE_CONTEXT}
+tok=$(sops -d --extract '["api_token"]' "${FORGE_TOKEN_SOPS:?forge-job-log: set FORGE_TOKEN_SOPS}")
+get() { curl -fsS -H "Authorization: token $tok" "$api/repos/$repo/$1"; }
+# ONE page: without `page` Forgejo 17 answers its whole task table (two minutes, hundreds of MB over the home line)
+tasks=$(get "actions/tasks?page=1&limit=100")
+# a run number first (small), else a task id
+rows=$(jq -r --argjson n "$ref" '.workflow_runs[] | select(.run_number == $n) | [.id, .name] | @tsv' <<< "$tasks")
+if [ -z "$rows" ]; then rows=$(jq -r --argjson n "$ref" '.workflow_runs[] | select(.id == $n) | [.id, .name] | @tsv' <<< "$tasks"); fi
+if [ -z "$rows" ] && [ "$ref" -gt 1000000 ]; then rows="$ref"$'\t'"${job:-?}"; fi   # an old task id outside the newest 100: trust it
+[ -n "$rows" ] || { echo "forge-job-log: no run or task $ref in $repo (newest 100 tasks searched)" >&2; exit 1; }
+if [ -n "$job" ]; then pick=$(awk -F'\t' -v j="$job" '$2 == j || $2 == "?" {print $1; exit}' <<< "$rows"); else
+  [ "$(wc -l <<< "$rows")" -eq 1 ] || { echo "forge-job-log: run $ref has several jobs, name one:" >&2; cut -f2 <<< "$rows" | sed 's/^/  /' >&2; exit 2; }
+  pick=$(cut -f1 <<< "$rows"); fi
+[ -n "${pick:-}" ] || { echo "forge-job-log: no job named $job in run $ref" >&2; exit 1; }
+pod=$(kubectl --context "$ctx" -n forgejo get pods -o name | sed -n 's#^pod/\(forgejo-[a-z0-9]*-[a-z0-9]*\)$#\1#p' | head -1)
+[ -n "$pod" ] || { echo "forge-job-log: no forgejo pod found" >&2; exit 1; }
+# The helper runs inside the pod (it needs the pod's store credential, which never leaves it): the log object is fetched from the S3 log store as .log.zst, else .log, and printed.
+kubectl --context "$ctx" -n forgejo exec "$pod" -c forgejo -- sh -c '
+  r=$1; id=$2; h=$(printf "%02x" $((id % 256))); t=$(mktemp)
+  for ext in log.zst log; do
+    if curl -s -f -m 30 -k --aws-sigv4 "aws:amz:us-east-1:s3" --user "$FORGEJO__storage__MINIO_ACCESS_KEY_ID:$FORGEJO__storage__MINIO_SECRET_ACCESS_KEY" \
+         "https://$FORGEJO__storage__MINIO_ENDPOINT/forgejo/actions_log/$r/$h/$id.$ext" -o "$t"; then cat "$t"; rm -f "$t"; exit 0; fi
+  done
+  rm -f "$t"; echo "forge-job-log: no log object for task $id (the job may not have started, or the log was swept)" >&2; exit 3' sh "$repo" "$pick" | zstd -dcf
