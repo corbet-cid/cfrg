@@ -23,6 +23,7 @@ pub mod lockrefresh;
 pub mod place;
 pub mod rebasered;
 pub mod replicate;
+pub mod store;
 
 /// One unit of work: run `hook_commands[command]` with `args` appended.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -46,6 +47,7 @@ const HOOKS: &[(&str, Planner)] = &[
     (place::PATH, place::plan),
     (rebasered::PATH, rebasered::plan),
     (replicate::PATH, replicate::plan),
+    (store::PATH, store::plan),
 ];
 
 pub fn lookup(path: &str) -> Option<&'static str> {
@@ -82,7 +84,7 @@ pub(crate) fn valid_repo(s: &str) -> bool {
 /// Commands with their own worker (seconds-long, time-critical): the rest share the one slow worker.
 const FAST: &[&str] = &["handoff"];
 /// Commands that run a cluster Job and wait for its end (minutes): their own worker, so they never delay a copy.
-const JOBS: &[&str] = &["rebasered", "replicate"];
+const JOBS: &[&str] = &["rebasered", "replicate", "store"];
 
 /// The queue: a bounded channel per worker plus the set of keys waiting in them.
 pub struct Queue {
