@@ -178,6 +178,7 @@ impl Bridge {
         } = workers;
         crate::hooks::run(Arc::clone(self), hook_rx);
         crate::hooks::run(Arc::clone(self), hook_fast_rx);
+        crate::hooks::queue_start(self);
         let bridge = Arc::clone(self);
         tokio::spawn(async move {
             while let Some((repo, tag)) = release_rx.recv().await {

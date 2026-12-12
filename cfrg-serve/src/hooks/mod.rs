@@ -160,6 +160,40 @@ pub fn accept(
     }
 }
 
+/// The jobs `start_commands` asks for: one per configured key, no arguments, key `start`. Unconfigured keys are skipped.
+pub fn start_jobs(cfg: &crate::config::Config) -> Vec<Job> {
+    let mut jobs = Vec::new();
+    for name in &cfg.start_commands {
+        if !cfg.hook_commands.contains_key(name) {
+            log(
+                "refused",
+                json!({"kind": "start", "command": name, "reason": "no command configured"}),
+            );
+            continue;
+        }
+        // Once per process start and bounded by the configuration: leaking the name is the static lifetime `Job` wants.
+        let command: &'static str = Box::leak(name.clone().into_boxed_str());
+        jobs.push(Job {
+            command,
+            key: "start".into(),
+            args: vec![],
+        });
+    }
+    jobs
+}
+
+/// Queue the start jobs (see `start_jobs`); one log line each.
+pub fn queue_start(bridge: &Arc<Bridge>) {
+    for job in start_jobs(&bridge.ctx().cfg) {
+        let command = job.command;
+        let state = bridge.hooks.enqueue(job);
+        log(
+            "accepted",
+            json!({"kind": "start", "command": command, "key": "start", "state": state}),
+        );
+    }
+}
+
 /// A worker: jobs in order, each a child process, one log line with the exit status.
 pub fn run(bridge: Arc<Bridge>, mut rx: mpsc::Receiver<Job>) {
     tokio::spawn(async move {
@@ -187,6 +221,44 @@ pub fn run(bridge: Arc<Bridge>, mut rx: mpsc::Receiver<Job>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn start_jobs_queue_only_configured_keys_without_arguments() {
+        let cfg: crate::config::Config = serde_json::from_value(json!({
+            "forge_api": "https://forge.example.org/api/v1",
+            "forge_web": "https://forge.example.org",
+            "github": {"api": "https://api.example.org", "uploads": "https://up.example.org", "orgs": []},
+            "gitlab": {"api": "https://gl.example.org/api/v4", "groups": []},
+            "hook_commands": {"copy": ["/hooks/copy.sh"]},
+            "start_commands": ["copy", "absent"],
+        }))
+        .unwrap();
+        let jobs = start_jobs(&cfg);
+        assert_eq!(
+            jobs,
+            vec![Job {
+                command: "copy",
+                key: "start".into(),
+                args: vec![],
+            }]
+        );
+        let (q, mut rx, _fast) = Queue::new();
+        assert_eq!(q.enqueue(jobs[0].clone()), "queued");
+        assert_eq!(rx.try_recv().unwrap().command, "copy");
+    }
+
+    #[test]
+    fn no_start_commands_means_no_start_jobs() {
+        let cfg: crate::config::Config = serde_json::from_value(json!({
+            "forge_api": "https://forge.example.org/api/v1",
+            "forge_web": "https://forge.example.org",
+            "github": {"api": "https://api.example.org", "uploads": "https://up.example.org", "orgs": []},
+            "gitlab": {"api": "https://gl.example.org/api/v4", "groups": []},
+            "hook_commands": {"copy": ["/hooks/copy.sh"]},
+        }))
+        .unwrap();
+        assert!(start_jobs(&cfg).is_empty());
+    }
 
     #[test]
     fn queue_drops_a_duplicate_until_taken() {

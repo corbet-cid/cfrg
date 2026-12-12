@@ -8,7 +8,8 @@
 //!   sweep        `cfrg relay sweep` (dry: only objects pending for ten years, a connection test of the database login)
 //!   releases     `cfrg-serve release-resume`: finishes the release uploads a restart cut off (the journal `release_intents`), when the serve config is there
 //!   releases     `cfrg-serve release-resume`: finishes the open release intents
-//!   copy         the git copy of every repository (the script of `/hooks/copy` without a repository): the catch-up for a missed push or new-repository event
+//!   copy         the git copy of every repository (the script of `/hooks/copy` without a repository): the daily audit of the copy (its counts are the only
+//!                source of the `cfrg_copies` gauges); a delivery missed while `cfrg-serve` was down is caught up at its start (`start_commands`)
 //!   gitlab-key   the GitLab key renewal (`--gitlab-key-script`), when the credentials gitlab_token and forgejo_push are there; dry: nothing is due (a connection test)
 //!
 //! `--operation resolve` of `cfrg native` prints the declared and derived rows as one placement.

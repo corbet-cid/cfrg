@@ -6,6 +6,11 @@ All notable changes are recorded here. The format follows
 
 ## [Unreleased]
 
+### Added
+- `cfrg-serve`: `start_commands` in the configuration queues the named hook commands once at start, with no arguments
+  (`["copy"]` = the git copy of every repository): the catch-up for deliveries sent while the service was down, which Forgejo
+  never retries. Unconfigured keys are logged and skipped. The `copy` step of `cfrg daily` stays as the daily audit of the copy.
+
 ## [0.4.0]
 
 ### Added

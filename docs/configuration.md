@@ -69,6 +69,7 @@ credentials directory, named by `FORGE_BRIDGE_SECRETS` (default `/secrets`). Unk
 | `placement` | no | Path of the placement document. It declares the contributed projects (never touched) and, for the wiki leg, the repositories. |
 | `wiki` | no | `{state, key, known_hosts, key_id}`: the state directory, the SSH deploy key (private half; `<key>.pub` beside it), the `known_hosts` file and the optional id of the deploy key on GitLab. Absent: a wiki event is answered 503. |
 | `hook_commands` | no | `{copy, downsync, lockrefresh, gate, handoff, enroll, place}`: the argv of the command a hook runs; the job's arguments are appended. A hook whose key is absent answers 503. cfrg ships none of these commands. |
+| `start_commands` | no | hook command keys queued once when the service starts, with no arguments (the key's whole scope: `copy` = every repository): the catch-up for deliveries sent while the service was down, which Forgejo never retries. A key `hook_commands` lacks is logged and skipped. Default: none |
 | `relay` | no | `{config, placement, credentials_dir, database_ca}`: the in-process relay. `config` is the relay configuration (next section), `placement` the placement it derives its repositories from, `credentials_dir` defaults to `/credentials`, `database_ca` is the CA file the database login is verified against. Absent: the relay routes answer 503. |
 | `replay` | no | `{ttl_seconds, capacity}`: how long (default 86400) and how many (default 10000) delivery ids are remembered. |
 
