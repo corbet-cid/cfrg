@@ -1,0 +1,514 @@
+#!/usr/bin/env python3
+"""wiki-watch: show wiki commits by others made after the grandfather baseline.
+
+Read-only. Talks only to the Forgejo API (GET), at most one request per
+second. Nothing is cloned and no wiki content is stored: the only file written
+is the baseline record. The output is a short table for the owner to read;
+nothing here reviews, corrects or imports a foreign edit.
+
+    wiki-watch baseline [--force]        record the current state of every wiki
+    wiki-watch [status] [--wiki ORG/REPO]... [--ours NAME_OR_EMAIL]... [--json]
+
+Grandfather rule: everything in the wikis when the baseline was taken counts as
+agreed, whoever wrote it. For every page of every watched wiki, `status` reads
+the revisions newest first and lists the commits by others that come before the
+baseline commit of that page or our own newest commit, whichever is met first.
+"""
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+import unicodedata
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import datetime, timezone
+from pathlib import Path
+
+TOOL_DIR = Path(__file__).resolve().parent
+# Settings come from the environment (nothing instance-specific lives here):
+#   WIKI_WATCH_API         forge API base, https://<forge>/api/v1 (required)
+#   WIKI_WATCH_HOSTS       hosts the API and its redirects may use, space or comma separated (required)
+#   WIKI_WATCH_ORGS        organisations whose wikis `baseline` records, space or comma separated
+#   WIKI_WATCH_IDENTITIES  git names and e-mails that count as "us", comma separated
+#   WIKI_WATCH_LIST        file with the watched wikis, one ORG/REPO per line (status without --wiki)
+#   WIKI_WATCH_CREDENTIAL  git credential helper that answers `get` with the forge token (required)
+#   WIKI_WATCH_BASELINE    the baseline file (required)
+#   WIKI_WATCH_OURS        extra identities for one run, comma separated
+
+
+def _words(name):
+    return tuple(w for w in os.environ.get(name, "").replace(",", " ").split() if w)
+
+
+DEFAULT_API = os.environ.get("WIKI_WATCH_API", "")
+ALLOWED_HOSTS = frozenset(_words("WIKI_WATCH_HOSTS"))
+ORGS = _words("WIKI_WATCH_ORGS")
+MIN_INTERVAL = 1.0  # seconds between API requests
+PAGE_LIMIT = 50
+MAX_REVISION_PAGES = 20  # hard stop for one page's history walk
+# Git identities that count as "us" (commit contract: one identity everywhere,
+# humans, agents and CI). Compared case-insensitively against the author name
+# and email. Set with WIKI_WATCH_IDENTITIES, extend with --ours or WIKI_WATCH_OURS (comma separated).
+OUR_IDENTITIES = frozenset(i.strip().casefold()
+                           for i in os.environ.get("WIKI_WATCH_IDENTITIES", "").split(",") if i.strip())
+WIKI_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
+
+
+def valid_wiki(name):
+    """ORG/REPO made of plain name characters; never a path-dots component."""
+    return bool(WIKI_RE.match(name)) and all(part not in (".", "..") for part in name.split("/"))
+
+
+class WatchError(Exception):
+    """A failure that ends the run with exit status 2."""
+
+
+# --- pacing -----------------------------------------------------------------
+
+class Throttle:
+    """Block so that wait() returns at least `interval` seconds apart."""
+
+    def __init__(self, interval=MIN_INTERVAL, clock=time.monotonic, sleep=time.sleep):
+        self.interval = interval
+        self.clock = clock
+        self.sleep = sleep
+        self.last = None
+
+    def wait(self):
+        if self.last is not None:
+            remaining = self.interval - (self.clock() - self.last)
+            if remaining > 0:
+                self.sleep(remaining)
+        self.last = self.clock()
+
+
+# --- credential and HTTP ----------------------------------------------------
+
+def credential_helper():
+    override = os.environ.get("WIKI_WATCH_CREDENTIAL")
+    if override:
+        return Path(override)
+    raise WatchError("set WIKI_WATCH_CREDENTIAL (a git credential helper)")
+
+
+def fetch_token(helper=None):
+    """Ask the git credential helper for the Forgejo token. Never printed."""
+    helper = Path(helper) if helper else credential_helper()
+    request = f"protocol=https\nhost={urllib.parse.urlsplit(DEFAULT_API).hostname}\n\n"
+    try:
+        done = subprocess.run([str(helper), "get"], input=request, text=True,
+                              capture_output=True, timeout=60, check=False)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise WatchError(f"credential helper could not run ({type(exc).__name__})")
+    if done.returncode != 0:
+        raise WatchError(f"credential helper failed (exit {done.returncode})")
+    for line in done.stdout.splitlines():
+        if line.startswith("password=") and len(line) > len("password="):
+            return line[len("password="):]
+    raise WatchError("credential helper returned no token")
+
+
+def check_host(url):
+    parts = urllib.parse.urlsplit(url)
+    if parts.scheme != "https" or parts.hostname not in ALLOWED_HOSTS:
+        raise WatchError(f"refusing host outside the Forgejo allowlist: {parts.hostname}")
+
+
+class PacedRedirects(urllib.request.HTTPRedirectHandler):
+    """Follow redirects only inside the allowlist, and count each as a request."""
+
+    def __init__(self, throttle):
+        self.throttle = throttle
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        check_host(newurl)
+        self.throttle.wait()
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+class Client:
+    """Minimal read-only Forgejo API client (GET only)."""
+
+    def __init__(self, token, base=DEFAULT_API, throttle=None):
+        check_host(base)
+        self.token = token
+        self.base = base.rstrip("/")
+        self.throttle = throttle or Throttle()
+        self.requests = 0
+        self.opener = urllib.request.build_opener(PacedRedirects(self.throttle))
+
+    def get(self, path, params=None):
+        """Return (status, total_count, parsed_json); 404 is returned, not raised."""
+        url = self.base + path
+        if params:
+            url += "?" + urllib.parse.urlencode(params)
+        req = urllib.request.Request(url, method="GET", headers={
+            "Authorization": f"token {self.token}",
+            "Accept": "application/json",
+            "User-Agent": "wiki-watch/1",
+        })
+        self.throttle.wait()
+        self.requests += 1
+        try:
+            with self.opener.open(req, timeout=30) as resp:
+                status, headers, body = resp.status, resp.headers, resp.read()
+                final = resp.geturl()
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                return 404, 0, None
+            raise WatchError(f"API answered HTTP {exc.code} for {path}")
+        except (urllib.error.URLError, OSError) as exc:
+            raise WatchError(f"API unreachable ({type(exc).__name__})")
+        # After a pointer redirect, talk to the final host directly.
+        idx = final.find("/api/v1")
+        if idx > 0 and final.startswith("https://") \
+                and urllib.parse.urlsplit(final).hostname in ALLOWED_HOSTS:
+            self.base = final[:idx + len("/api/v1")]
+        try:
+            total = int(headers.get("X-Total-Count", "0"))
+            data = json.loads(body)
+        except (ValueError, TypeError):
+            raise WatchError(f"API returned unreadable data for {path}")
+        return status, total, data
+
+
+# --- API reads --------------------------------------------------------------
+
+def parse_date(value):
+    try:
+        return datetime.fromisoformat(str(value))
+    except ValueError:
+        return None
+
+
+def list_pages(client, wiki):
+    """Pages of a wiki as [{"page", "sha", "date"}]; None when there is no wiki.
+
+    "sha" and "date" are the page's newest commit.
+    """
+    pages, number = [], 1
+    while True:
+        status, total, data = client.get(f"/repos/{wiki}/wiki/pages",
+                                         {"limit": PAGE_LIMIT, "page": number})
+        if status == 404:
+            return None
+        if not isinstance(data, list):
+            raise WatchError(f"unexpected page list for {wiki}")
+        for item in data:
+            last = item.get("last_commit") or {}
+            name = str(item.get("sub_url") or item.get("title") or "")
+            if name:
+                pages.append({"page": name, "sha": str(last.get("sha", "")),
+                              "date": str((last.get("author") or {}).get("date", ""))})
+        if not data or (len(pages) >= total if total else len(data) < PAGE_LIMIT):
+            return pages
+        number += 1
+
+
+def org_wikis(client, org):
+    """Names (ORG/REPO) of the org's repositories that have wiki content."""
+    names, count, number = [], 0, 1
+    while True:
+        status, total, data = client.get(f"/orgs/{org}/repos",
+                                         {"limit": PAGE_LIMIT, "page": number})
+        if status == 404:
+            raise WatchError(f"organization not found: {org}")
+        if not isinstance(data, list):
+            raise WatchError(f"unexpected repository list for {org}")
+        for repo in data:
+            full = f"{org}/{repo.get('name', '')}"
+            has = repo.get("has_wiki_contents")
+            if has is None and repo.get("has_wiki"):  # older server: probe
+                has = list_pages(client, full) is not None
+            if has and not repo.get("external_wiki") and valid_wiki(full):
+                names.append(full)
+        count += len(data)
+        if not data or (count >= total if total else len(data) < PAGE_LIMIT):
+            return names
+        number += 1
+
+
+# --- baseline ---------------------------------------------------------------
+
+def wiki_list_path():
+    override = os.environ.get("WIKI_WATCH_LIST")
+    if override:
+        return Path(override)
+    raise WatchError("set WIKI_WATCH_LIST (the file of watched wikis) or name --wiki")
+
+
+def require_api():
+    if not DEFAULT_API or not ALLOWED_HOSTS:
+        raise WatchError("set WIKI_WATCH_API and WIKI_WATCH_HOSTS")
+
+
+def baseline_path():
+    override = os.environ.get("WIKI_WATCH_BASELINE")
+    if override:
+        return Path(override)
+    raise WatchError("set WIKI_WATCH_BASELINE (the baseline file)")
+
+
+def now_utc():
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def wiki_state(pages):
+    """Baseline entry for one wiki: newest page commit plus each page's commit."""
+    entry = {"head": None, "head_date": None,
+             "pages": {p["page"]: p["sha"] for p in pages}}
+    dated = [(parse_date(p["date"]), p) for p in pages if p["sha"]]
+    dated = [(d, p) for d, p in dated if d is not None]
+    if dated:
+        _, newest = max(dated, key=lambda item: item[0])
+        entry["head"], entry["head_date"] = newest["sha"], newest["date"]
+    return entry
+
+
+def take_baseline(client, orgs, taken_at):
+    wikis = {}
+    for org in orgs:
+        for wiki in org_wikis(client, org):
+            pages = list_pages(client, wiki)
+            if pages is not None:
+                wikis[wiki] = wiki_state(pages)
+    return {"version": 1, "taken_at": taken_at, "orgs": list(orgs), "wikis": wikis}
+
+
+def refuse_overwrite(path, force):
+    if Path(path).exists() and not force:
+        raise WatchError(f"baseline exists ({path}); re-baselining accepts every foreign "
+                         "commit so far, use --force only on the owner's word")
+
+
+def save_baseline(path, data, force=False):
+    path = Path(path)
+    refuse_overwrite(path, force)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def load_baseline(path):
+    path = Path(path)
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        raise WatchError(f"no baseline at {path}; run `wiki-watch baseline` first")
+    except ValueError:
+        raise WatchError(f"baseline unreadable: {path}")
+    if not isinstance(data, dict) or not isinstance(data.get("wikis"), dict):
+        raise WatchError(f"baseline malformed: {path}")
+    return data
+
+
+# --- status logic -----------------------------------------------------------
+
+def our_identities(extra=()):
+    ids = set(OUR_IDENTITIES)
+    env = os.environ.get("WIKI_WATCH_OURS", "")
+    for item in list(extra) + env.split(","):
+        item = item.strip().casefold()
+        if item:
+            ids.add(item)
+    return ids
+
+
+def is_own(commit, ours):
+    author = (commit or {}).get("author") or {}
+    name = str(author.get("name", "")).casefold()
+    email = str(author.get("email", "")).casefold()
+    return name in ours or email in ours
+
+
+def foreign_until_stop(commits, ours, base_sha):
+    """Split a newest-first commit list at the baseline commit or our first own commit.
+
+    Returns (foreign_commits, stop) with stop one of "baseline", "own", None.
+    The baseline commit itself is grandfathered, whoever wrote it.
+    """
+    foreign = []
+    for commit in commits:
+        if base_sha and commit.get("sha") == base_sha:
+            return foreign, "baseline"
+        if is_own(commit, ours):
+            return foreign, "own"
+        foreign.append(commit)
+    return foreign, None
+
+
+def page_foreign(client, wiki, page, ours, base_sha):
+    """Foreign revisions of one page after the baseline. Returns (rows, stop).
+
+    A further history page is fetched only while no stop point has been seen.
+    """
+    seen, rows, number = 0, [], 1
+    while number <= MAX_REVISION_PAGES:
+        status, total, data = client.get(
+            f"/repos/{wiki}/wiki/revisions/{urllib.parse.quote(page, safe='')}",
+            {"page": number})
+        if status == 404:
+            return rows, None
+        commits = data.get("commits") if isinstance(data, dict) else None
+        if not isinstance(commits, list):
+            raise WatchError(f"unexpected revision list for {wiki}/{page}")
+        foreign, stop = foreign_until_stop(commits, ours, base_sha)
+        for commit in foreign:
+            author = commit.get("author") or {}
+            rows.append({
+                "wiki": wiki, "page": page,
+                "author": str(author.get("name", "")),
+                "date": str(author.get("date", "")),
+                "commit": str(commit.get("sha", "")),
+            })
+        seen += len(commits)
+        if stop or not commits or (total and seen >= total):
+            return rows, stop
+        number += 1
+    raise WatchError(f"history of {wiki}/{page} exceeds {MAX_REVISION_PAGES} pages")
+
+
+def page_note(wiki_known, base_sha, stop):
+    if not wiki_known:
+        return "new wiki"
+    if not base_sha:
+        return "new page"
+    if stop is None:
+        return "baseline commit not found"
+    return ""
+
+
+def watch(client, wikis, ours, baseline):
+    """Collect foreign rows after the baseline. Returns (rows, summary)."""
+    rows, summary = [], {"wikis": 0, "pages": 0, "skipped": []}
+    for wiki in wikis:
+        pages = list_pages(client, wiki)
+        if pages is None:
+            summary["skipped"].append(wiki)
+            continue
+        summary["wikis"] += 1
+        known = baseline["wikis"].get(wiki)
+        base_pages = (known or {}).get("pages", {})
+        for meta in pages:
+            summary["pages"] += 1
+            base_sha = base_pages.get(meta["page"]) or None
+            found, stop = page_foreign(client, wiki, meta["page"], ours, base_sha)
+            note = page_note(known is not None, base_sha, stop)
+            for row in found:
+                row["note"] = note
+            rows.extend(found)
+    rows.sort(key=lambda r: r["date"], reverse=True)  # newest first within a page
+    rows.sort(key=lambda r: (r["wiki"], r["page"]))   # stable: groups by wiki and page
+    return rows, summary
+
+
+# --- presentation -----------------------------------------------------------
+
+def clean(text, width):
+    """Printable, single-line, bounded: foreign text must not steer the reader."""
+    text = "".join(" " if ch.isspace() else ("?" if unicodedata.category(ch)[0] == "C" else ch)
+                   for ch in str(text))
+    text = " ".join(text.split())
+    return text if len(text) <= width else text[:width - 1] + "~"
+
+
+def short_date(value):
+    parsed = parse_date(value)
+    return parsed.strftime("%Y-%m-%d %H:%M") if parsed else clean(value, 16)
+
+
+def render(rows, summary, requests, taken_at):
+    lines = []
+    if rows:
+        head = ("WIKI", "PAGE", "DATE (UTC)", "AUTHOR", "COMMIT", "NOTE")
+        body = [(clean(r["wiki"], 28), clean(r["page"], 28), short_date(r["date"]),
+                 clean(r["author"], 28), clean(r["commit"][:8], 8), r.get("note", ""))
+                for r in rows]
+        widths = [max(len(head[i]), *(len(b[i]) for b in body)) for i in range(6)]
+        fmt = lambda cells: "  ".join(c.ljust(widths[i]) for i, c in enumerate(cells)).rstrip()
+        lines.append(fmt(head))
+        lines.extend(fmt(b) for b in body)
+    else:
+        lines.append("No foreign commits after the baseline.")
+    tail = (f"{len(rows)} foreign commit(s) after baseline {clean(taken_at, 20)}; "
+            f"{summary['wikis']} wiki(s), {summary['pages']} page(s), {requests} API request(s).")
+    if summary["skipped"]:
+        tail += " No wiki: " + ", ".join(clean(w, 40) for w in summary["skipped"]) + "."
+    lines.append("")
+    lines.append(tail)
+    return "\n".join(lines)
+
+
+# --- configuration and entry point -----------------------------------------
+
+def read_wiki_list(path):
+    wikis = []
+    for raw in Path(path).read_text(encoding="utf-8").splitlines():
+        line = raw.split("#", 1)[0].strip()
+        if line and line not in wikis:
+            wikis.append(line)
+    return wikis
+
+
+def validate_wikis(wikis):
+    for wiki in wikis:
+        if not valid_wiki(wiki):
+            raise WatchError(f"not an ORG/REPO name: {wiki!r}")
+    return wikis
+
+
+def run_baseline(client, force):
+    path = baseline_path()
+    data = take_baseline(client, ORGS, now_utc())
+    save_baseline(path, data, force=force)
+    pages = sum(len(w["pages"]) for w in data["wikis"].values())
+    print(f"Baseline recorded {data['taken_at']}: {len(data['wikis'])} wiki(s), "
+          f"{pages} page(s), {client.requests} API request(s).")
+    for wiki, entry in sorted(data["wikis"].items()):
+        print(f"  {wiki}  head {str(entry['head'])[:8]}  {len(entry['pages'])} page(s)")
+    print(f"Written to {path}")
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog="wiki-watch", description=__doc__.split("\n\n")[0])
+    parser.add_argument("command", nargs="?", default="status", choices=["status", "baseline"])
+    parser.add_argument("--wiki", action="append", metavar="ORG/REPO",
+                        help="status: watch this wiki instead of the list in wikis.txt (repeatable)")
+    parser.add_argument("--ours", action="append", default=[], metavar="NAME_OR_EMAIL",
+                        help="status: one more git identity that counts as ours (repeatable)")
+    parser.add_argument("--json", action="store_true", help="status: machine-readable output")
+    parser.add_argument("--force", action="store_true",
+                        help="baseline: overwrite an existing baseline")
+    args = parser.parse_args(argv)
+    try:
+        if args.command == "baseline":
+            require_api()
+            refuse_overwrite(baseline_path(), args.force)  # before any request
+            run_baseline(Client(fetch_token(), os.environ.get("WIKI_WATCH_API", DEFAULT_API)),
+                         args.force)
+            return 0
+        wikis = validate_wikis(args.wiki or read_wiki_list(wiki_list_path()))
+        require_api()
+        baseline = load_baseline(baseline_path())
+        client = Client(fetch_token(), os.environ.get("WIKI_WATCH_API", DEFAULT_API))
+        rows, summary = watch(client, wikis, our_identities(args.ours), baseline)
+    except WatchError as exc:
+        print(f"wiki-watch: {exc}", file=sys.stderr)
+        return 2
+    taken_at = str(baseline.get("taken_at", "?"))
+    if args.json:
+        print(json.dumps({"baseline": taken_at, "foreign": rows, **summary,
+                          "requests": client.requests}, indent=2))
+    else:
+        print(render(rows, summary, client.requests, taken_at))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
