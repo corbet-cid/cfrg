@@ -4,7 +4,7 @@ All notable changes are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project follows
 [Semantic Versioning](https://semver.org/); while it is below 1.0 a minor version may change behaviour.
 
-## [Unreleased]
+## [0.5.1]
 
 ### Fixed
 - `cfrg-serve`: `/hooks/rebasered` read the repository of an `action_run_success` from the top level of the payload, where
