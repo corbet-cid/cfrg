@@ -84,10 +84,12 @@ pub(crate) fn valid_repo(s: &str) -> bool {
     matches!(s.split_once('/'), Some((o, r)) if part(o) && part(r) && !r.contains('/'))
 }
 
-/// Commands with their own worker (seconds-long, time-critical): the rest share the one slow worker.
 /// Green runs dropped by [`rebasered::plan`] since the process started; every `filtered` log line carries the running total.
 static FILTERED: AtomicU64 = AtomicU64::new(0);
+/// Pushes dropped by [`replicate::decide`] (a repository the replication does not cover) since the process started.
+static REPLICATE_FILTERED: AtomicU64 = AtomicU64::new(0);
 
+/// Commands with their own worker (seconds-long, time-critical): the rest share the one slow worker.
 const FAST: &[&str] = &["handoff"];
 /// Commands that hand an event on to the cluster (the deployment's command records it for a separate job starter, so the
 /// internet-facing service never holds the right to start a Job): their own worker, so a slow or unreachable cluster API
@@ -179,6 +181,24 @@ pub fn accept(
         }
         return (200, "ignored"); // another event or action: the sender must not retry
     };
+    if path == replicate::PATH {
+        match replicate::decide(bridge.ctx().cfg.replicate_list.as_deref(), &job.key) {
+            replicate::Verdict::Queue => {}
+            replicate::Verdict::Unfiltered(reason) => log(
+                "unfiltered",
+                json!({"kind": "hook", "command": "replicate", "repository": job.key, "reason": reason}),
+            ),
+            replicate::Verdict::Filtered => {
+                // a push to a repository the replication does not cover: not queued, so it starts no run
+                let total = REPLICATE_FILTERED.fetch_add(1, Ordering::Relaxed) + 1;
+                log(
+                    "filtered",
+                    json!({"kind": "hook", "command": "replicate", "repository": job.key, "filtered_total": total}),
+                );
+                return (200, "ignored");
+            }
+        }
+    }
     if !bridge.ctx().cfg.hook_commands.contains_key(job.command) {
         log(
             "refused",

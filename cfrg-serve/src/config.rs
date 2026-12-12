@@ -36,6 +36,10 @@ pub struct Config {
     /// A key `hook_commands` does not configure is logged and skipped.
     #[serde(default)]
     pub start_commands: Vec<String>,
+    /// The repositories `/hooks/replicate` acts on: the path of a JSON file, an array of `OWNER/REPO` (the deployment generates it
+    /// from the same facts as the replication itself). A push to any other repository is logged as `filtered` and never queued.
+    /// Absent, unreadable, malformed or empty = no filter: every repository is queued, so a missing list can never lose a replication.
+    pub replicate_list: Option<String>,
     /// The in-process relay (cfrg-relay): its configuration, the placement and the credentials directory.
     pub relay: Option<RelayConfig>,
     #[serde(default)]
