@@ -83,7 +83,9 @@ pub(crate) fn valid_repo(s: &str) -> bool {
 
 /// Commands with their own worker (seconds-long, time-critical): the rest share the one slow worker.
 const FAST: &[&str] = &["handoff"];
-/// Commands that run a cluster Job and wait for its end (minutes): their own worker, so they never delay a copy.
+/// Commands that hand an event on to the cluster (the deployment's command records it for a separate job starter, so the
+/// internet-facing service never holds the right to start a Job): their own worker, so a slow or unreachable cluster API
+/// never delays a copy or a handoff.
 const JOBS: &[&str] = &["rebasered", "replicate", "store"];
 
 /// The queue: a bounded channel per worker plus the set of keys waiting in them.
