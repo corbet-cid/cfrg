@@ -7,12 +7,15 @@ All notable changes are recorded here. The format follows
 ## [Unreleased]
 
 ### Changed
-- The GitHub write gate holds no organisation for good. The pause record that the gate (and the flag probe) wrote and that only a
-  person removed is now a back-off that lasts one hourly budget window and is removed by the next executing flush; an
-  organisation the daily probe reads as `flagged` is skipped while it reads so and written to again as soon as it reads `normal`
-  (`flags.json` beside the pause folder). A record of the old form counts from its modification time. `status` lists `holds` with
-  the reason and the end of each window. The kill switch stays the one hold that only a person sets and removes
-  ([gate](docs/gate.md)). The settings, wiki and transfer writes of `cfrg native` ask the same question.
+- The GitHub write gate stops for nothing but the kill switch, which only a person sets and removes. A pause record per
+  organisation (written by the gate on a throttling answer and by the flag probe, removed by a person) is gone: such entries
+  hold nothing and an executing flush removes them. A rate-limit answer of GitHub (429, or 403 with `retry-after`, with
+  `x-ratelimit-remaining: 0` or with a secondary-limit message; a plain permission 403 is no longer taken for one) is waited out
+  exactly as GitHub says (`retry-after`, else `x-ratelimit-reset`, else one minute doubled per earlier answer), and the pace is
+  halved for the next hour and grows back as the answers age (`paused_dir/pace.json`, `status` `pace`). What the daily probe
+  reads about an organisation (`flagged`) is reported by `status` and holds nothing; unexpected runs or bot pull requests
+  after a first push are reported and hold nothing. The settings, wiki and transfer writes of `cfrg native` wait for the same
+  record ([gate](docs/gate.md)). `docs/gate.md` states how far below GitHub's documented limits the budgets in use are.
 
 ### Added
 - Adapter capability `transfer`: a namespace change of a destination is moved by `plan` (`transfer-planned`) and

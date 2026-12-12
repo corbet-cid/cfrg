@@ -201,9 +201,9 @@ fn status(config: &Config) -> Result<Value> {
     let now = now();
     let entries = Ledger::new(&config.state_dir).load(now)?;
     let queue = gate::load_queue(&config.state_dir)?;
-    // Only the organisations held back right now: a spent back-off record or an organisation the probe reads normal is not listed.
-    let holds = gate::holds(&config.paused_dir, now);
-    let paused: Vec<&String> = holds.keys().collect();
+    // GitHub's own wait and the halved pace after a rate-limit answer; both end by themselves.
+    let pace = config.pace(now);
+    let paced = config.budgets.paced(pace.halvings);
     let mut diverged = gate::load_diverged(&config.state_dir)?;
     diverged.retain(|name, _| config.repos.contains_key(name));
     let b = &config.budgets;
@@ -212,9 +212,13 @@ fn status(config: &Config) -> Result<Value> {
     Ok(json!({
         "kill_switch": config.kill_switch.exists(),
         "hold_tags": config.hold_tags,
-        "paused": paused,
-        // Why each is held and until when: `flagged` ends when the probe reads the organisation normal, `backoff` at `until`.
-        "holds": holds,
+        // Information only: what the daily probe reads. A flagged organisation takes writes like any other.
+        "flagged": gate::flagged_orgs(&config.paused_dir),
+        // `wait_seconds`: GitHub asked for it and nothing is written until it is over. `halvings`: the rate-limit answers of the last
+        // hour, each halves the pace (the effective figures follow) and the pace grows back as they age.
+        "pace": {"wait_seconds": pace.wait_until.saturating_sub(now), "halvings": pace.halvings,
+                 "pushes_per_hour": paced.pushes_per_hour, "org_pushes_per_hour": paced.org_pushes_per_hour,
+                 "repo_min_gap_secs": paced.repo_min_gap_secs, "create_min_gap_secs": paced.create_min_gap_secs},
         "queue": queue,
         "max_prune": config.max_prune,
         // Repositories the gate holds back (diverged copy, too many copy-only branches, a rejected push): `diverged.json`.
@@ -332,21 +336,6 @@ fn base64(input: &[u8]) -> String {
     out
 }
 
-fn blocked(error: &str) -> bool {
-    let e = error.to_ascii_lowercase();
-    [
-        "403",
-        "429",
-        "402",
-        "abuse",
-        "rate limit",
-        "secondary",
-        "too many",
-    ]
-    .iter()
-    .any(|m| e.contains(m))
-}
-
 fn workflow_file(value: &str) -> bool {
     !value.contains('/')
         && (value.ends_with(".yml") || value.ends_with(".yaml"))
@@ -416,6 +405,20 @@ pub(crate) fn api_base(api: &str) -> Result<String> {
 pub(crate) struct HttpAnswer {
     pub(crate) status: u16,
     pub(crate) body: Vec<u8>,
+    /// The headers that tell a rate limit: `retry-after` (seconds), `x-ratelimit-remaining`, `x-ratelimit-reset` (Unix seconds).
+    pub(crate) retry_after: Option<u64>,
+    pub(crate) remaining: Option<u64>,
+    pub(crate) reset: Option<u64>,
+}
+
+/// The last numeric value of the header `name` in a dumped header block.
+fn header_number(headers: &str, name: &str) -> Option<u64> {
+    headers
+        .lines()
+        .filter_map(|line| line.split_once(':'))
+        .filter(|(key, _)| key.trim().eq_ignore_ascii_case(name))
+        .filter_map(|(_, value)| value.trim().parse().ok())
+        .next_back()
 }
 
 fn gate_environment(token: &str) -> Environment {
@@ -446,6 +449,7 @@ fn api_request(
     .with_stderr_events()
     .without_child_stderr();
     let output = tempfile::NamedTempFile::new()?;
+    let headers = tempfile::NamedTempFile::new()?;
     let mut input = tempfile::NamedTempFile::new()?;
     let mut args: Vec<String> = [
         "curl",
@@ -473,6 +477,8 @@ fn api_request(
     .collect();
     args.push(output.path().to_string_lossy().into_owned());
     args.extend([
+        "--dump-header".into(),
+        headers.path().to_string_lossy().into_owned(),
         "--write-out".into(),
         "%{http_code}".into(),
         "--request".into(),
@@ -498,12 +504,20 @@ fn api_request(
     if status == 0 {
         return Err(failure("Unknown HTTP outcome"));
     }
+    let dumped = std::fs::read_to_string(headers.path()).unwrap_or_default();
     Ok(HttpAnswer {
         status,
         body: std::fs::read(output.path())?,
+        retry_after: header_number(&dumped, "retry-after"),
+        remaining: header_number(&dumped, "x-ratelimit-remaining"),
+        reset: header_number(&dumped, "x-ratelimit-reset"),
     })
 }
 
+/// One GitHub API call through the gate. A rate-limit answer (403 or 429 with `retry-after`, with `x-ratelimit-remaining` at 0,
+/// or a secondary-limit message) is written down: nothing is written to GitHub before the time it asked for, and the pace is
+/// halved for the next hour (`gate::Pace`). The call then fails, so the flush ends; the delayed writes go out at the next flush
+/// after the wait. Any other answer, a plain permission refusal included, is returned to the caller as it is.
 pub(crate) fn github(
     config: &Config,
     org: &str,
@@ -513,26 +527,33 @@ pub(crate) fn github(
     path: &str,
     body: Option<&Value>,
 ) -> Result<HttpAnswer> {
-    match api_request(api, token, method, path, body) {
-        Ok(answer) => {
-            if blocked(&format!("HTTP {}", answer.status)) {
-                // The first sign of throttling or abuse backs the whole organisation off for one hourly window.
-                config.pause(org, now(), &format!("HTTP {}", answer.status))?;
-                return Err(failure(format!(
-                    "{org} paused after HTTP {}",
-                    answer.status
-                )));
-            }
-            Ok(answer)
-        }
-        Err(error) => {
-            if blocked(&error.to_string()) {
-                config.pause(org, now(), "a throttling answer")?;
-                return Err(failure(format!("{org} paused after a throttling answer")));
-            }
-            Err(error)
-        }
+    let answer = api_request(api, token, method, path, body)?;
+    let limited = answer.status == 403 || answer.status == 429;
+    let text = if limited {
+        String::from_utf8_lossy(&answer.body).into_owned()
+    } else {
+        String::new()
+    };
+    let now = now();
+    let wait = gate::rate_limit_wait(
+        &gate::Answer {
+            status: answer.status,
+            retry_after: answer.retry_after,
+            remaining: answer.remaining,
+            reset: answer.reset,
+            body: &text,
+        },
+        now,
+        config.pace(now).halvings,
+    );
+    if let Some(wait) = wait {
+        config.record_rate_limit(now, wait, &format!("HTTP {}", answer.status))?;
+        return Err(failure(format!(
+            "GitHub answered HTTP {} to {org}: no write for {wait} s, then at a halved pace for an hour",
+            answer.status
+        )));
     }
+    Ok(answer)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -565,7 +586,7 @@ fn create(
         now,
         ledger: &entries,
         kill_switch_set: config.kill_switch.exists(),
-        org_paused: config.org_paused(org, now),
+        pace: config.pace(now),
     };
     if let Err(deny) = gate::decide(
         &config.budgets,
@@ -861,7 +882,7 @@ fn initial_scan(
 }
 
 /// Switch Actions OFF for one listed repository through the gate. The gate never turns Actions on (R6: no CI on any copy).
-/// Refuses while the kill switch is set or the organisation is paused.
+/// Refuses while the kill switch is set or GitHub's wait is running.
 fn actions(config: &Config, token_env: &str, api: &str, name: &str, execute: bool) -> Result<()> {
     let (org, repo) = gate::split(name)?;
     if !config.repos.contains_key(name) {
@@ -872,8 +893,12 @@ fn actions(config: &Config, token_env: &str, api: &str, name: &str, execute: boo
     if config.kill_switch.exists() {
         return Err(failure("kill switch is set"));
     }
-    if config.org_paused(org, now()) {
-        return Err(failure(format!("{org} is paused")));
+    let pace = config.pace(now());
+    if pace.wait_until > now() {
+        return Err(failure(format!(
+            "GitHub asked to wait: {} s to wait",
+            pace.wait_until - now()
+        )));
     }
     if !execute {
         println!(
@@ -941,7 +966,7 @@ fn dispatch(
         now,
         ledger: &entries,
         kill_switch_set: config.kill_switch.exists(),
-        org_paused: config.org_paused(org, now),
+        pace: config.pace(now),
     };
     if let Err(deny) = gate::decide(
         &config.budgets,
@@ -1033,9 +1058,10 @@ fn flush(
     let mut entries = ledger.load(now())?;
     let mut queue = gate::load_queue(&config.state_dir)?;
     let order = gate::order(config, &queue);
-    // A back-off record whose window is over is spent: remove it (an executing flush only, a dry run changes nothing).
+    // What the old gate and probe left in the pause folder holds nothing any more: remove it (an executing flush only, a dry run
+    // changes nothing).
     let released = if execute {
-        gate::release_ended(&config.paused_dir, now())
+        gate::clear_legacy_pauses(&config.paused_dir)
     } else {
         Vec::new()
     };
@@ -1125,7 +1151,7 @@ fn flush(
                     now,
                     ledger: &entries,
                     kill_switch_set: config.kill_switch.exists(),
-                    org_paused: config.org_paused(org, now),
+                    pace: config.pace(now),
                 };
                 let verdict =
                     gate::decide(&config.budgets, &world, entry.lane, org, repo, Kind::Create);
@@ -1138,7 +1164,7 @@ fn flush(
                 now,
                 ledger: &entries,
                 kill_switch_set: config.kill_switch.exists(),
-                org_paused: config.org_paused(org, now),
+                pace: config.pace(now),
             };
             if let Err(deny) = gate::decide(
                 &config.budgets,
@@ -1256,7 +1282,7 @@ fn flush(
             now,
             ledger: &entries,
             kill_switch_set: config.kill_switch.exists(),
-            org_paused: config.org_paused(org, now),
+            pace: config.pace(now),
         };
         if let Err(deny) = gate::decide(&config.budgets, &world, entry.lane, org, repo, Kind::Push)
         {
@@ -1420,23 +1446,17 @@ fn flush(
                 }
             }
             if scan.offending_runs > 0 || scan.bot_pulls > 0 || scan.dependabot_running > 0 {
-                config.pause(
-                    org,
-                    gate::unix_now(),
-                    "unexpected runs or bot pull requests after a first push",
-                )?;
-                gate::save_queue(&config.state_dir, &queue)?;
-                let reason = format!(
-                    "{org} paused: {} unexpected workflow runs, {} bot pull requests and {} Dependabot runs still open after the first push to {name}",
-                    scan.offending_runs, scan.bot_pulls, scan.dependabot_running
-                );
-                println!("{}", json!({"flush": report, "stopped": reason}));
-                return Err(failure(reason));
+                // Reported, never a reason to stop: the organisation goes on at the paced speed, and the Actions of the copy stay off.
+                report.push(json!({"repo": name, "verdict": "first push: unexpected activity (reported, nothing held)",
+                                   "workflow_runs": scan.offending_runs,
+                                   "dependabot_running": scan.dependabot_running,
+                                   "bot_pulls": scan.bot_pulls}));
+            } else {
+                report.push(json!({"repo": name, "verdict": "first push clean",
+                                   "workflow_runs": scan.offending_runs,
+                                   "dependabot_runs": scan.dependabot_runs,
+                                   "bot_pulls": scan.bot_pulls}));
             }
-            report.push(json!({"repo": name, "verdict": "first push clean",
-                               "workflow_runs": scan.offending_runs,
-                               "dependabot_runs": scan.dependabot_runs,
-                               "bot_pulls": scan.bot_pulls}));
             // R6: Actions stay off after the push; the gate only ever switches them off. Verify that they still are.
             if actions_enabled(config, org, &api, token, repo)? {
                 switch_actions_off(config, org, &api, token, repo)?;
@@ -1464,17 +1484,11 @@ fn flush(
                 }
                 report.push(row);
             }
-            (pushed, lfs) => {
+            (pushed, _) => {
                 let rejection = pushed
                     .as_ref()
                     .err()
                     .is_some_and(|e| rejected(&e.to_string()));
-                let error = pushed
-                    .err()
-                    .or_else(|| lfs.err())
-                    .map(|e| e.to_string())
-                    .unwrap_or_default();
-                let text = error;
                 if rejection {
                     // Nothing was pushed (atomic) and the destination said no: hold this exact push, keep the queue entry.
                     let refs = plan.updates.iter().chain(&plan.prune).cloned().collect();
@@ -1494,23 +1508,13 @@ fn flush(
                 } else {
                     report.push(json!({"repo": name, "verdict": "push failed"}));
                 }
-                // The first line only: the rest is the push's stdout (ref names, a branch called `fix-403`).
-                if blocked(text.lines().next().unwrap_or_default()) {
-                    config.pause(org, now, "a throttling answer to a push")?;
-                    gate::save_queue(&config.state_dir, &queue)?;
-                    println!(
-                        "{}",
-                        json!({"flush": report, "stopped": format!("{org} paused after: {}", text.lines().next().unwrap_or(""))})
-                    );
-                    return Err(failure(format!("{org} paused")));
-                }
             }
         }
     }
     gate::save_queue(&config.state_dir, &queue)?;
     let mut summary = json!({"flush": report, "executed": execute});
     if !released.is_empty() {
-        summary["released"] = json!(released);
+        summary["legacy_pauses_removed"] = json!(released);
     }
     println!("{summary}");
     Ok(())
@@ -1610,10 +1614,27 @@ mod tests {
     }
 
     #[test]
-    fn throttling_answers_stop_the_lane() {
-        assert!(blocked("remote: Permission denied ... 403"));
-        assert!(blocked("HTTP 429 Too Many Requests"));
-        assert!(blocked("You have triggered an abuse detection mechanism"));
-        assert!(!blocked("non-fast-forward"));
+    fn the_rate_limit_headers_are_read_without_regard_to_case() {
+        let dumped = "HTTP/2 403 \r\ncontent-type: application/json\r\nRetry-After: 37\r\nX-RateLimit-Remaining: 0\r\nx-ratelimit-reset: 1797000000\r\nx-ratelimit-limit: 5000\r\n\r\n";
+        assert_eq!(header_number(dumped, "retry-after"), Some(37));
+        assert_eq!(header_number(dumped, "x-ratelimit-remaining"), Some(0));
+        assert_eq!(
+            header_number(dumped, "x-ratelimit-reset"),
+            Some(1_797_000_000)
+        );
+        assert_eq!(header_number("HTTP/2 200 \r\n\r\n", "retry-after"), None);
+        // An HTTP date is no number of seconds: it is left out, never guessed.
+        assert_eq!(
+            header_number(
+                "retry-after: Wed, 21 Oct 2026 07:28:00 GMT\r\n",
+                "retry-after"
+            ),
+            None
+        );
+        // The newest of two blocks (a redirect, then the answer) wins.
+        assert_eq!(
+            header_number("retry-after: 5\r\n\r\nretry-after: 9\r\n", "retry-after"),
+            Some(9)
+        );
     }
 }

@@ -1,4 +1,4 @@
-//! `cfrg gate delete-repo` without network: the allowlist, the kill switch, a paused organisation, the pacing of
+//! `cfrg gate delete-repo` without network: the allowlist, the kill switch, GitHub's wait, the pacing of
 //! deletions and the refusal to act without a credential to verify with. The GitHub reads (private? head?) are unit
 //! tests in `src/delete.rs`.
 use serde_json::json;
@@ -72,12 +72,26 @@ fn nothing_is_verified_or_deleted_without_a_credential() {
 }
 
 #[test]
-fn the_kill_switch_and_a_paused_organisation_stop_a_deletion() {
+fn the_kill_switch_and_githubs_wait_stop_a_deletion_and_a_pause_entry_does_not() {
     let (_dir, root) = setup();
     fs::create_dir(root.join("paused")).unwrap();
     fs::create_dir(root.join("paused/old")).unwrap();
-    assert!(refused(&root, "old/thing", &[]).contains("organisation is paused"));
-    fs::remove_dir(root.join("paused/old")).unwrap();
+    // The entry the old gate left for an organisation holds nothing: the refusal is the missing credential, not a pause.
+    assert!(!refused(&root, "old/thing", &[]).contains("paused"));
+    let t = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    fs::write(
+        root.join("paused/pace.json"),
+        format!(
+            r#"[{{"at":{t},"wait_until":{},"cause":"HTTP 429"}}]"#,
+            t + 600
+        ),
+    )
+    .unwrap();
+    assert!(refused(&root, "old/thing", &[]).contains("GitHub asked to wait"));
+    fs::remove_file(root.join("paused/pace.json")).unwrap();
     fs::create_dir(root.join("kill")).unwrap();
     assert!(refused(&root, "old/thing", &[]).contains("kill switch is set"));
 }

@@ -953,7 +953,7 @@ fn a_copy_only_branch_that_moved_after_the_plan_is_not_deleted() {
     assert_eq!(f.rev("dest/o/r.git", "main"), f.rev("src.git", "main"));
 }
 
-// ---- every hold ends by itself: a pause is a speed brake, and nothing waits for a person ----
+// ---- every hold ends by itself: a stop is a speed brake, and only the kill switch waits for a person ----
 
 fn unix_now() -> u64 {
     std::time::SystemTime::now()
@@ -963,14 +963,20 @@ fn unix_now() -> u64 {
 }
 
 impl Fixture {
-    /// The record the gate writes when GitHub throttles it, written `age` seconds ago.
-    fn back_off(&self, org: &str, age: u64) {
+    /// What GitHub's rate-limit answer left behind: a wait that ends at `wait_until`, written at `at`.
+    fn github_asked(&self, at: u64, wait_until: u64) {
         fs::create_dir_all(self.root.join("paused")).unwrap();
         fs::write(
-            self.root.join("paused").join(org),
-            serde_json::json!({"since": unix_now() - age, "cause": "HTTP 429"}).to_string(),
+            self.root.join("paused/pace.json"),
+            serde_json::json!([{"at": at, "wait_until": wait_until, "cause": "HTTP 429"}])
+                .to_string(),
         )
         .unwrap();
+    }
+
+    /// What the old gate and probe left: an empty directory per organisation, standing until a person removed it.
+    fn pause_entry(&self, org: &str) {
+        fs::create_dir_all(self.root.join("paused").join(org)).unwrap();
     }
 
     /// What the daily flag probe last read, beside the pause folder.
@@ -983,88 +989,67 @@ impl Fixture {
     }
 }
 
-/// A throttling answer backs the organisation off for one hourly window. The push that waits stays queued and goes out on the
-/// first flush after the window, and the spent record is removed by that flush.
+/// GitHub's own wait holds every write until the second it named, the waiting push stays queued, and the first flush after the
+/// wait pushes it: nobody lifted anything.
 #[test]
-fn a_back_off_ends_with_its_window_and_the_waiting_push_goes_out() {
+fn githubs_wait_holds_the_flush_exactly_until_its_time_and_the_waiting_push_goes_out() {
     let f = fixture();
     f.write_config(serde_json::json!({}), serde_json::json!({}));
-    f.back_off("o", 10);
+    let t = unix_now();
+    f.github_asked(t, t + 600);
     let held = f.flush();
-    assert_eq!(
-        held["flush"][0]["verdict"], "held: organisation is paused",
+    assert!(
+        held["flush"][0]["verdict"]
+            .as_str()
+            .unwrap()
+            .starts_with("held: GitHub asked to wait"),
         "{held}"
     );
     assert!(f.dest_refs().is_empty());
     let status = f.status();
-    assert_eq!(status["paused"], serde_json::json!(["o"]));
-    assert_eq!(status["holds"]["o"]["hold"], "backoff");
     assert_eq!(
         status["queue"][0]["repo"], "o/r",
         "the write waits in the queue"
     );
+    assert!(status["pace"]["wait_seconds"].as_u64().unwrap() > 500);
+    assert_eq!(status["pace"]["halvings"], 1);
 
-    // The window is over (the record is older than an hour): the same flush call now writes, and nobody lifted anything.
-    f.back_off("o", 3601);
+    // The wait is over: the same flush now writes (the answer came an hour ago too, so the pace is whole again).
+    f.github_asked(t - 7200, t - 3600);
     let status = f.status();
-    assert_eq!(
-        status["paused"],
-        serde_json::json!([]),
-        "a spent record is not a hold: {status}"
-    );
+    assert_eq!(status["pace"]["wait_seconds"], 0);
+    assert_eq!(status["pace"]["halvings"], 0);
     let done = f.flush();
     assert_eq!(done["flush"][0]["verdict"], "pushed", "{done}");
-    assert_eq!(done["released"], serde_json::json!(["o"]));
     assert_eq!(f.rev("dest/o/r.git", "main"), f.rev("src.git", "main"));
-    assert!(
-        !f.root.join("paused/o").exists(),
-        "the spent record is removed"
-    );
 }
 
-/// While GitHub reads an organisation as flagged the gate skips its writes, because they cannot succeed; the day the daily probe
-/// reads it normal the next flush writes by itself, with no file removed by hand.
+/// The daily probe's reading that GitHub hides an organisation is information: it is reported and the organisation takes its
+/// writes at the paced speed like any other.
 #[test]
-fn a_flagged_organisation_is_skipped_until_the_probe_reads_it_normal() {
+fn a_flagged_organisation_takes_its_writes_and_is_only_reported() {
     let f = fixture();
     f.write_config(serde_json::json!({}), serde_json::json!({}));
     f.probe_reads("o", "flagged");
-    let held = f.flush();
-    assert_eq!(
-        held["flush"][0]["verdict"], "held: organisation is paused",
-        "{held}"
-    );
-    assert!(f.dest_refs().is_empty());
-    assert_eq!(f.status()["holds"]["o"]["hold"], "flagged");
-    // A second flush changes nothing and spends nothing.
-    f.flush();
-    assert_eq!(f.status()["pushes"]["hour"], 0);
-
-    f.probe_reads("o", "normal");
+    assert_eq!(f.status()["flagged"], serde_json::json!(["o"]));
     let done = f.flush();
     assert_eq!(done["flush"][0]["verdict"], "pushed", "{done}");
-    assert_eq!(f.status()["paused"], serde_json::json!([]));
+    assert_eq!(f.rev("dest/o/r.git", "main"), f.rev("src.git", "main"));
+    assert_eq!(
+        f.status()["flagged"],
+        serde_json::json!(["o"]),
+        "still reported"
+    );
 }
 
-/// The pause directories the old probe and the old gate left behind (empty, never removed) are older than their cause: once their
-/// organisation reads normal they hold nothing, and the first executing flush removes them. A fresh one still holds, and a dry
-/// run removes nothing.
+/// What the old gate and probe left in the pause folder (an empty directory per organisation) holds nothing, however old it is,
+/// and an executing flush removes it; a dry run removes nothing.
 #[test]
-fn an_old_pause_directory_holds_nothing_and_a_fresh_one_still_does() {
+fn the_pause_entries_of_the_old_gate_hold_nothing_and_an_executing_flush_removes_them() {
     let f = fixture();
     f.write_config(serde_json::json!({}), serde_json::json!({}));
-    f.probe_reads("o", "normal");
-    fs::create_dir_all(f.root.join("paused/o")).unwrap();
-    let held = f.flush();
-    assert_eq!(
-        held["flush"][0]["verdict"], "held: organisation is paused",
-        "a fresh directory holds: {held}"
-    );
-
-    fs::File::open(f.root.join("paused/o"))
-        .unwrap()
-        .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(40 * 86_400))
-        .unwrap();
+    f.pause_entry("o");
+    f.pause_entry("other");
     gate(&f.root, &["enqueue", "o/r"], false);
     let dry = gate(&f.root, &["flush"], false);
     assert_eq!(dry["flush"][0]["verdict"], "would push", "{dry}");
@@ -1072,17 +1057,18 @@ fn an_old_pause_directory_holds_nothing_and_a_fresh_one_still_does() {
         f.root.join("paused/o").exists(),
         "a dry run removes nothing"
     );
-    assert!(dry.get("released").is_none());
-
     let done = f.flush();
     assert_eq!(done["flush"][0]["verdict"], "pushed", "{done}");
-    assert_eq!(done["released"], serde_json::json!(["o"]));
+    assert_eq!(
+        done["legacy_pauses_removed"],
+        serde_json::json!(["o", "other"])
+    );
     assert!(!f.root.join("paused/o").exists());
+    assert!(!f.root.join("paused/other").exists());
 }
 
-/// A budget hold ends with its window: a push held by the repository gap stays queued, and once the ledger entry that caused the
-/// hold is older than the gap, the next flush pushes it. The kill switch is the one hold that stays until a person removes it; the
-/// gate never touches it.
+/// Every budget hold ends with its window and the only stop that waits for a person is the kill switch, which the gate never
+/// touches.
 #[test]
 fn a_budget_hold_ends_with_its_window_and_only_the_kill_switch_waits_for_a_person() {
     let f = fixture();
@@ -1129,8 +1115,9 @@ fn a_budget_hold_ends_with_its_window_and_only_the_kill_switch_waits_for_a_perso
         &f.work,
         &["push", "-q", "../src.git", "HEAD:refs/heads/main"],
     );
-    f.back_off("o", 7200);
-    f.probe_reads("o", "normal");
+    // Nothing a pause entry or a probe reading says matters: the kill switch is the one stop that waits for a person.
+    f.probe_reads("o", "flagged");
+    f.pause_entry("o");
     let killed = f.flush();
     assert!(
         killed["flush"][0]["verdict"]

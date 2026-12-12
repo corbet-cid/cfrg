@@ -745,7 +745,7 @@ impl<'a> Session<'a> {
 
     /// A public GitHub copy: the same decision as GitLab, but the copy is read through the REST
     /// API, and read and push go over HTTPS with the installation token (no deploy key).
-    /// Every write waits for the gate's files: a kill switch or a paused organisation holds it.
+    /// Every write waits for the gate's files: a kill switch or GitHub's wait holds it.
     fn github_destination(
         &mut self,
         io: &mut dyn Transport,
@@ -862,7 +862,6 @@ impl<'a> Session<'a> {
         if !(self.options.write && action.writes()) {
             return Ok(row);
         }
-        let org = path.split('/').next().unwrap_or_default();
         let (Some(kill), Some(paused)) = (
             &self.options.github_kill_switch,
             &self.options.github_paused_dir,
@@ -871,9 +870,9 @@ impl<'a> Session<'a> {
                 "a GitHub wiki push needs the write gate's kill switch and pause folder".into(),
             );
         };
-        if kill.exists() || crate::gate::org_paused_now(paused, org) {
+        if kill.exists() || crate::gate::rate_limited_now(paused) {
             row["pushed"] = json!(false);
-            row["note"] = json!("held by the write gate (kill switch or paused organisation)");
+            row["note"] = json!("held by the write gate (kill switch or GitHub's wait)");
             return Ok(row);
         }
         if self.pushes >= self.options.max_pushes {

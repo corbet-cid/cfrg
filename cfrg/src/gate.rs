@@ -7,13 +7,15 @@
 //!
 //! Policy (ORG-MOVE-PLAN section 7): one overall budget per hour and day, one per organisation and
 //! hour, a minimum gap per repository, a daily cap on new repositories and on Actions runs, a reserved
-//! slice for build-relevant repositories (lane `build`) that a bulk fill cannot use, a back-off record
-//! per organisation (written by the gate on a throttling answer; it ends by itself after one hourly
-//! window), the probe's reading of an organisation that GitHub hides (a hold that ends when the
-//! organisation reads normal again) and a kill-switch directory (the one hold that only a person lifts).
+//! slice for build-relevant repositories (lane `build`) that a bulk fill cannot use, and a kill-switch
+//! file (the one stop that only a person sets and lifts). Every other brake is a speed brake that ends by
+//! itself: a budget window slides on, and when GitHub answers a request with a rate limit the gate waits
+//! exactly as GitHub says and halves its pace for the next hour, which then grows back (see [`Pace`]).
+//! No organisation is ever held back for what GitHub shows about it: the daily probe's reading that an
+//! organisation is flagged is information (`cfrg gate status`), not a reason to stop a write.
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     fs::{self, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
@@ -65,6 +67,34 @@ impl Default for Budgets {
             create_min_gap_secs: 300,
             build_reserve_per_hour: 6,
             build_reserve_per_day: 30,
+        }
+    }
+}
+
+impl Budgets {
+    /// The budgets at a pace halved `halvings` times: the hourly counts are halved (never below one while the budget is not
+    /// zero) and the gaps between two writes are doubled, once per halving. The daily totals stay as they are, so a slow hour
+    /// delays the work and never shrinks what a day may take.
+    pub fn paced(&self, halvings: u32) -> Self {
+        if halvings == 0 {
+            return self.clone();
+        }
+        let count = |n: u64| {
+            if n == 0 {
+                0
+            } else {
+                n.checked_shr(halvings).unwrap_or(0).max(1)
+            }
+        };
+        let gap = |n: u64| n.saturating_mul(1u64.checked_shl(halvings).unwrap_or(u64::MAX));
+        Self {
+            pushes_per_hour: count(self.pushes_per_hour),
+            org_pushes_per_hour: count(self.org_pushes_per_hour),
+            build_reserve_per_hour: count(self.build_reserve_per_hour),
+            repo_min_gap_secs: gap(self.repo_min_gap_secs),
+            create_min_gap_secs: gap(self.create_min_gap_secs),
+            delete_min_gap_secs: gap(self.delete_min_gap_secs),
+            ..self.clone()
         }
     }
 }
@@ -151,9 +181,9 @@ pub struct Config {
     pub repos: BTreeMap<String, RepoConfig>,
     /// Directory with ledger.jsonl and queue.json.
     pub state_dir: PathBuf,
-    /// The back-off records: `<dir>/<org>` holds that organisation's writes for one hourly window after the gate wrote it (a
-    /// throttling answer, bot activity on a fresh copy), then it is spent and the gate removes it. The probe's `flags.json`
-    /// lies beside this directory (`<dir>/../flags.json`): an organisation it reads as flagged is held for as long as it does.
+    /// The folder of the gate's pacing record `pace.json` (what GitHub asked for after a rate-limit answer, see [`Pace`]); the
+    /// daily probe's `flags.json` lies beside it (`<dir>/../flags.json`). The name is older than its use: the folder once held a
+    /// pause record per organisation. The gate pauses no organisation any more, and an executing flush removes such a leftover.
     pub paused_dir: PathBuf,
     /// This directory exists = nothing is written to GitHub at all. Only a person sets and removes it; the gate never does.
     pub kill_switch: PathBuf,
@@ -183,14 +213,14 @@ impl Config {
         Ok(config)
     }
 
-    /// Whether writes to `org` are held back at `now` (see [`org_hold`]).
-    pub fn org_paused(&self, org: &str, now: u64) -> bool {
-        org_hold(&self.paused_dir, org, now).is_some()
+    /// The pace at `now`: GitHub's wait and the halvings of the last hour (see [`load_pace`]).
+    pub fn pace(&self, now: u64) -> Pace {
+        load_pace(&self.paused_dir, now)
     }
 
-    /// Back off from `org` for one hourly window from `now` (see [`pause`]).
-    pub fn pause(&self, org: &str, now: u64, cause: &str) -> Result<()> {
-        pause(&self.paused_dir, org, now, cause)
+    /// Writes down that GitHub asked for `wait` seconds at `now` (see [`record_rate_limit`]).
+    pub fn record_rate_limit(&self, now: u64, wait: u64, cause: &str) -> Result<()> {
+        record_rate_limit(&self.paused_dir, now, wait, cause)
     }
 }
 
@@ -222,140 +252,164 @@ pub fn unix_now() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-/// Why an organisation's writes are held back right now. Both holds end by themselves; neither waits for a person (the kill
-/// switch is the one hold a person owns).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(tag = "hold", rename_all = "lowercase")]
-pub enum OrgHold {
-    /// GitHub itself reads the organisation as flagged (anonymous page 404, API 200), so a write cannot succeed. Ends when the
-    /// daily probe reads the organisation normal again.
-    Flagged,
-    /// The gate backs off after a throttling answer (or bot activity on a fresh copy) until `until` (Unix seconds): one hourly
-    /// budget window from the answer, counted again from the next one.
-    Backoff { until: u64 },
+/// What GitHub asked of the gate when it throttled a request, and how that slows the writes. Both parts end by themselves
+/// and neither waits for a person.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct Pace {
+    /// No write before this time (Unix seconds), exactly as GitHub's answer said; 0 = no wait.
+    pub wait_until: u64,
+    /// The rate-limit answers of the last hour. Each halves the pace until it is an hour old, so the pace grows back by itself,
+    /// one halving for every hour that passes without a new answer (see [`Budgets::paced`]).
+    pub halvings: u32,
 }
 
-/// What the gate writes to `<paused_dir>/<org>` when GitHub throttles it. A directory or a file that does not parse is a
-/// record from before this form existed (it was empty and never removed): its age is its modification time.
-#[derive(Debug, Deserialize, Serialize)]
-struct Backoff {
-    since: u64,
+/// The pacing record in the pause folder: the rate-limit answers of the last hour.
+pub const PACE_FILE: &str = "pace.json";
+
+/// One rate-limit answer as the gate wrote it down.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+struct Signal {
+    at: u64,
+    wait_until: u64,
     cause: String,
 }
 
-/// The daily probe's result file, beside the pause folder: `{"<org>": {"state": "flagged" | "normal" | "absent", ...}}`.
-fn flags_path(paused_dir: &Path) -> PathBuf {
-    paused_dir
-        .parent()
-        .unwrap_or_else(|| Path::new(""))
-        .join("flags.json")
+fn read_signals(dir: &Path) -> Vec<Signal> {
+    fs::read_to_string(dir.join(PACE_FILE))
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
 }
 
-/// The organisations the probe last read as flagged. A missing or unreadable file reads as none: the gate then writes, and a
-/// flagged organisation that still takes a write is only slower to be noticed, never blocked for good.
-fn flagged_orgs(paused_dir: &Path) -> Vec<String> {
-    let Ok(text) = fs::read_to_string(flags_path(paused_dir)) else {
-        return Vec::new();
-    };
-    let Ok(serde_json::Value::Object(flags)) = serde_json::from_str(&text) else {
-        return Vec::new();
-    };
-    flags
-        .into_iter()
-        .filter(|(_, row)| row.get("state").and_then(|s| s.as_str()) == Some("flagged"))
-        .map(|(org, _)| org)
-        .collect()
-}
-
-/// When the record at `path` was written: the `since` it carries, else its modification time (a record of the old form).
-fn record_since(path: &Path) -> Option<u64> {
-    let meta = fs::metadata(path).ok()?;
-    if meta.is_file() {
-        if let Some(record) = fs::read_to_string(path)
-            .ok()
-            .and_then(|text| serde_json::from_str::<Backoff>(&text).ok())
-        {
-            return Some(record.since);
-        }
+/// The pace at `now`. A missing or unreadable record reads as the full pace: the gate never stops for a file it cannot read.
+pub fn load_pace(dir: &Path, now: u64) -> Pace {
+    let signals = read_signals(dir);
+    Pace {
+        wait_until: signals
+            .iter()
+            .map(|s| s.wait_until)
+            .filter(|until| *until > now)
+            .max()
+            .unwrap_or(0),
+        halvings: signals
+            .iter()
+            .filter(|s| s.at.saturating_add(HOUR) > now)
+            .count()
+            .try_into()
+            .unwrap_or(u32::MAX),
     }
-    let modified = meta.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
-    Some(modified.as_secs())
 }
 
-/// What holds the writes to `org` at `now`, if anything. Read only: nothing here removes a record.
-pub fn org_hold(paused_dir: &Path, org: &str, now: u64) -> Option<OrgHold> {
-    if flagged_orgs(paused_dir).iter().any(|f| f == org) {
-        return Some(OrgHold::Flagged);
-    }
-    let until = record_since(&paused_dir.join(org))?.saturating_add(HOUR);
-    (now < until).then_some(OrgHold::Backoff { until })
+/// Whether GitHub's wait is running now (the check of the writes that are not the gate's own, such as `cfrg native`).
+pub fn rate_limited_now(dir: &Path) -> bool {
+    load_pace(dir, unix_now()).wait_until > 0
 }
 
-/// Whether the writes to `org` are held back right now.
-pub fn org_paused_now(paused_dir: &Path, org: &str) -> bool {
-    org_hold(paused_dir, org, unix_now()).is_some()
-}
-
-/// Back off from `org`: the record `<paused_dir>/<org>` holds its writes for one hourly window from `now`. A second answer
-/// rewrites the record and starts the window again. It replaces a record of the old form (an empty directory).
-pub fn pause(paused_dir: &Path, org: &str, now: u64, cause: &str) -> Result<()> {
-    fs::create_dir_all(paused_dir)?;
-    let path = paused_dir.join(org);
-    if path.is_dir() {
-        fs::remove_dir(&path)?;
-    }
-    let record = Backoff {
-        since: now,
+/// Writes down that GitHub asked for `wait` seconds at `now`. An answer whose hour and wait are over is dropped.
+pub fn record_rate_limit(dir: &Path, now: u64, wait: u64, cause: &str) -> Result<()> {
+    fs::create_dir_all(dir)?;
+    let mut signals = read_signals(dir);
+    signals.retain(|s| s.at.saturating_add(HOUR) > now || s.wait_until > now);
+    signals.push(Signal {
+        at: now,
+        wait_until: now.saturating_add(wait),
         cause: cause.into(),
-    };
-    fs::write(path, serde_json::to_string(&record)?)?;
+    });
+    let temporary = dir.join(format!("{PACE_FILE}.new"));
+    fs::write(&temporary, serde_json::to_string(&signals)?)?;
+    fs::rename(temporary, dir.join(PACE_FILE))?;
     Ok(())
 }
 
-/// Removes the records whose window is over and returns the organisations they held. An organisation that GitHub still reads as
-/// flagged stays held by that reading, not by its record.
-pub fn release_ended(paused_dir: &Path, now: u64) -> Vec<String> {
-    let mut released = Vec::new();
-    for entry in fs::read_dir(paused_dir).into_iter().flatten().flatten() {
-        let path = entry.path();
-        let Some(since) = record_since(&path) else {
+/// One answer of the GitHub API, as far as the rate limit is concerned.
+pub struct Answer<'a> {
+    pub status: u16,
+    /// `retry-after`, in seconds.
+    pub retry_after: Option<u64>,
+    /// `x-ratelimit-remaining` and `x-ratelimit-reset` (Unix seconds).
+    pub remaining: Option<u64>,
+    pub reset: Option<u64>,
+    pub body: &'a str,
+}
+
+/// How long GitHub asks the gate to wait after this answer, or `None` when the answer is no rate limit (a 403 for a missing
+/// permission is none). GitHub's documented rule: `retry-after` seconds; else, with `x-ratelimit-remaining` at 0, until
+/// `x-ratelimit-reset`; else at least one minute, doubling with every earlier answer of the last hour (`earlier`), never
+/// longer than that hour.
+pub fn rate_limit_wait(answer: &Answer<'_>, now: u64, earlier: u32) -> Option<u64> {
+    if answer.status != 403 && answer.status != 429 {
+        return None;
+    }
+    if let Some(seconds) = answer.retry_after {
+        return Some(seconds);
+    }
+    if answer.remaining == Some(0) {
+        if let Some(reset) = answer.reset {
+            return Some(reset.saturating_sub(now));
+        }
+    }
+    let body = answer.body.to_ascii_lowercase();
+    if answer.status == 429 || body.contains("rate limit") || body.contains("abuse detection") {
+        let minute = 60u64.saturating_mul(1u64.checked_shl(earlier).unwrap_or(u64::MAX));
+        return Some(minute.min(HOUR));
+    }
+    None
+}
+
+/// What the old gate and probe wrote to the pause folder: one entry per organisation that stood until a person removed it.
+/// Nothing reads them any more. Removes them and returns the names.
+pub fn clear_legacy_pauses(dir: &Path) -> Vec<String> {
+    let mut removed = Vec::new();
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let Ok(name) = entry.file_name().into_string() else {
             continue;
         };
-        if now < since.saturating_add(HOUR) {
+        if name == PACE_FILE || name.starts_with(&format!("{PACE_FILE}.")) {
             continue;
         }
+        let path = entry.path();
         let gone = if path.is_dir() {
             fs::remove_dir(&path)
         } else {
             fs::remove_file(&path)
         };
-        if let (Ok(()), Ok(name)) = (gone, entry.file_name().into_string()) {
-            released.push(name);
+        if gone.is_ok() {
+            removed.push(name);
         }
     }
-    released.sort();
-    released
+    removed.sort();
+    removed
 }
 
-/// Every organisation that is held back at `now`, with the reason (`cfrg gate status`).
-pub fn holds(paused_dir: &Path, now: u64) -> BTreeMap<String, OrgHold> {
-    let mut names: BTreeSet<String> = fs::read_dir(paused_dir)
+/// The daily probe's result file, beside the pause folder: `{"<org>": {"state": "flagged" | "normal" | "absent", ...}}`.
+fn flags_path(dir: &Path) -> PathBuf {
+    dir.parent()
+        .unwrap_or_else(|| Path::new(""))
+        .join("flags.json")
+}
+
+/// The organisations the probe last read as flagged. INFORMATION ONLY: it is reported by `cfrg gate status` and never stops a
+/// write. A missing or unreadable file reads as none.
+pub fn flagged_orgs(dir: &Path) -> Vec<String> {
+    let Ok(text) = fs::read_to_string(flags_path(dir)) else {
+        return Vec::new();
+    };
+    let Ok(serde_json::Value::Object(flags)) = serde_json::from_str(&text) else {
+        return Vec::new();
+    };
+    let mut flagged: Vec<String> = flags
         .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|(_, row)| row.get("state").and_then(|s| s.as_str()) == Some("flagged"))
+        .map(|(org, _)| org)
         .collect();
-    names.extend(flagged_orgs(paused_dir));
-    names
-        .into_iter()
-        .filter_map(|org| org_hold(paused_dir, &org, now).map(|hold| (org, hold)))
-        .collect()
+    flagged.sort();
+    flagged
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Deny {
     KillSwitch,
-    OrgPaused,
+    RateLimited { wait: u64 },
     UnknownRepo,
     RepoGap { wait: u64 },
     OrgHourly,
@@ -373,7 +427,7 @@ impl Deny {
     pub fn text(&self) -> String {
         match self {
             Self::KillSwitch => "kill switch is set".into(),
-            Self::OrgPaused => "organisation is paused".into(),
+            Self::RateLimited { wait } => format!("GitHub asked to wait: {wait} s to wait"),
             Self::UnknownRepo => "repository is not listed in the gate configuration".into(),
             Self::RepoGap { wait } => format!("repository gap: {wait} s to wait"),
             Self::OrgHourly => "organisation hourly push budget is used".into(),
@@ -396,7 +450,7 @@ pub struct World<'a> {
     pub now: u64,
     pub ledger: &'a [Entry],
     pub kill_switch_set: bool,
-    pub org_paused: bool,
+    pub pace: Pace,
 }
 
 fn count(world: &World<'_>, window: u64, kind: Kind, org: Option<&str>) -> u64 {
@@ -429,9 +483,13 @@ pub fn decide(
     if world.kill_switch_set {
         return Err(Deny::KillSwitch);
     }
-    if world.org_paused {
-        return Err(Deny::OrgPaused);
+    if world.pace.wait_until > world.now {
+        return Err(Deny::RateLimited {
+            wait: world.pace.wait_until - world.now,
+        });
     }
+    let paced = budgets.paced(world.pace.halvings);
+    let budgets = &paced;
     match kind {
         Kind::Create => {
             let org_cap = budgets
@@ -885,7 +943,7 @@ mod tests {
             now: NOW,
             ledger,
             kill_switch_set: false,
-            org_paused: false,
+            pace: Pace::default(),
         }
     }
     fn verdict(
@@ -904,7 +962,7 @@ mod tests {
     }
 
     #[test]
-    fn the_kill_switch_and_a_paused_org_stop_everything() {
+    fn the_kill_switch_stops_everything() {
         let b = Budgets::default();
         let mut w = world(&[]);
         w.kill_switch_set = true;
@@ -915,11 +973,7 @@ mod tests {
             );
         }
         w.kill_switch_set = false;
-        w.org_paused = true;
-        assert_eq!(
-            decide(&b, &w, Lane::Build, "o", "r", Kind::Push),
-            Err(Deny::OrgPaused)
-        );
+        assert_eq!(decide(&b, &w, Lane::Build, "o", "r", Kind::Push), Ok(()));
     }
 
     #[test]
@@ -1268,7 +1322,7 @@ mod tests {
             now: 1_000_000,
             ledger: &[entry(1_000_000 - 100)],
             kill_switch_set: false,
-            org_paused: false,
+            pace: Pace::default(),
         };
         assert_eq!(
             decide(&b, &w, Lane::Bulk, "p", "y", Kind::Delete),
@@ -1279,7 +1333,7 @@ mod tests {
             now: 1_000_000,
             ledger: &spaced,
             kill_switch_set: false,
-            org_paused: false,
+            pace: Pace::default(),
         };
         assert_eq!(
             decide(&b, &w, Lane::Bulk, "p", "y", Kind::Delete),
@@ -1466,7 +1520,7 @@ mod tests {
     }
     // ---- every hold ends by itself (the owner's rule: the brake is a speed brake, no hold waits for a person) ----
 
-    /// A pause folder `<root>/paused` with the probe's `flags.json` beside it (written by the caller).
+    /// A pause folder `<root>/paused`, with the probe's `flags.json` beside it when a test writes one.
     fn pause_folder() -> (tempfile::TempDir, PathBuf) {
         let dir = tempfile::tempdir().unwrap();
         let paused = dir.path().join("paused");
@@ -1474,187 +1528,275 @@ mod tests {
         (dir, paused)
     }
 
-    fn probe_reads(paused: &Path, rows: &[(&str, &str)]) {
-        let body: serde_json::Map<String, serde_json::Value> = rows
-            .iter()
-            .map(|(org, state)| {
-                (
-                    (*org).to_string(),
-                    serde_json::json!({"state": state, "checked": "2026-12-12T04:10:03Z", "expected": "normal"}),
-                )
-            })
+    fn answer(status: u16, body: &str) -> Answer<'_> {
+        Answer {
+            status,
+            retry_after: None,
+            remaining: None,
+            reset: None,
+            body,
+        }
+    }
+
+    #[test]
+    fn github_is_waited_out_exactly_as_it_says() {
+        // `retry-after` wins, in seconds.
+        let mut a = answer(403, "You have exceeded a secondary rate limit.");
+        a.retry_after = Some(37);
+        assert_eq!(rate_limit_wait(&a, NOW, 0), Some(37));
+        // The primary limit: until `x-ratelimit-reset`, and a reset that has passed is no wait.
+        let mut a = answer(403, "API rate limit exceeded");
+        a.remaining = Some(0);
+        a.reset = Some(NOW + 900);
+        assert_eq!(rate_limit_wait(&a, NOW, 3), Some(900));
+        a.reset = Some(NOW - 5);
+        assert_eq!(rate_limit_wait(&a, NOW, 0), Some(0));
+        // A 429 without a header, a secondary-limit message: at least one minute, doubling per earlier answer, never over an hour.
+        assert_eq!(rate_limit_wait(&answer(429, ""), NOW, 0), Some(60));
+        let secondary = answer(403, "You have exceeded a secondary rate limit");
+        assert_eq!(rate_limit_wait(&secondary, NOW, 0), Some(60));
+        assert_eq!(rate_limit_wait(&secondary, NOW, 1), Some(120));
+        assert_eq!(rate_limit_wait(&secondary, NOW, 3), Some(480));
+        assert_eq!(rate_limit_wait(&secondary, NOW, 40), Some(HOUR));
+        let abuse = answer(403, "You have triggered an abuse detection mechanism");
+        assert_eq!(rate_limit_wait(&abuse, NOW, 0), Some(60));
+    }
+
+    #[test]
+    fn a_refusal_that_is_no_rate_limit_is_none() {
+        // A permission refusal, a missing page and a server error are ordinary errors, never a wait.
+        assert_eq!(
+            rate_limit_wait(
+                &answer(403, "Resource not accessible by integration"),
+                NOW,
+                0
+            ),
+            None
+        );
+        assert_eq!(rate_limit_wait(&answer(404, "Not Found"), NOW, 0), None);
+        assert_eq!(rate_limit_wait(&answer(502, "rate limit"), NOW, 0), None);
+        assert_eq!(rate_limit_wait(&answer(200, ""), NOW, 0), None);
+        // Remaining 0 without a reset time falls back to the minute.
+        let mut a = answer(403, "API rate limit exceeded");
+        a.remaining = Some(0);
+        assert_eq!(rate_limit_wait(&a, NOW, 0), Some(60));
+    }
+
+    #[test]
+    fn a_wait_ends_exactly_when_github_said_and_stops_every_write() {
+        let (_dir, paused) = pause_folder();
+        assert_eq!(
+            load_pace(&paused, NOW),
+            Pace::default(),
+            "no record: full pace"
+        );
+        record_rate_limit(&paused, NOW, 90, "HTTP 429").unwrap();
+        let pace = load_pace(&paused, NOW + 1);
+        assert_eq!(pace.wait_until, NOW + 90);
+        for kind in [Kind::Push, Kind::Create, Kind::ActionsRun, Kind::Delete] {
+            let held = World {
+                now: NOW + 89,
+                ledger: &[],
+                kill_switch_set: false,
+                pace: load_pace(&paused, NOW + 89),
+            };
+            assert_eq!(
+                decide(&Budgets::default(), &held, Lane::Bulk, "o", "r", kind),
+                Err(Deny::RateLimited { wait: 1 }),
+                "{kind:?} waits"
+            );
+            let free = World {
+                now: NOW + 90,
+                ledger: &[],
+                kill_switch_set: false,
+                pace: load_pace(&paused, NOW + 90),
+            };
+            assert_eq!(
+                decide(&Budgets::default(), &free, Lane::Bulk, "o", "r", kind),
+                Ok(()),
+                "{kind:?} goes out the second the wait ends"
+            );
+        }
+        // The wait belongs to the credential, not to an organisation, so the writes that are not the gate's own ask the same file.
+        let (_other, folder) = pause_folder();
+        assert!(!rate_limited_now(&folder));
+        record_rate_limit(&folder, unix_now(), 600, "HTTP 429").unwrap();
+        assert!(rate_limited_now(&folder));
+    }
+
+    #[test]
+    fn the_pace_is_halved_for_an_hour_and_grows_back_by_itself() {
+        let b = Budgets::default();
+        let paced = b.paced(1);
+        assert_eq!(paced.pushes_per_hour, b.pushes_per_hour / 2);
+        assert_eq!(paced.org_pushes_per_hour, b.org_pushes_per_hour / 2);
+        assert_eq!(paced.repo_min_gap_secs, b.repo_min_gap_secs * 2);
+        assert_eq!(paced.create_min_gap_secs, b.create_min_gap_secs * 2);
+        assert_eq!(paced.delete_min_gap_secs, b.delete_min_gap_secs * 2);
+        assert_eq!(
+            paced.pushes_per_day, b.pushes_per_day,
+            "the day's total is not shrunk"
+        );
+        assert_eq!(paced.new_repos_per_day, b.new_repos_per_day);
+        assert_eq!(b.paced(0), b);
+        assert_eq!(b.paced(2).pushes_per_hour, b.pushes_per_hour / 4);
+        assert_eq!(
+            b.paced(60).pushes_per_hour,
+            1,
+            "never below one while the budget is not zero"
+        );
+        assert_eq!(
+            b.paced(90).repo_min_gap_secs,
+            u64::MAX,
+            "saturates, never overflows"
+        );
+
+        let (_dir, paused) = pause_folder();
+        record_rate_limit(&paused, NOW, 60, "HTTP 429").unwrap();
+        record_rate_limit(&paused, NOW + 600, 60, "HTTP 429").unwrap();
+        // two answers in the hour: a quarter of the pace; each ends one hour after it came
+        assert_eq!(load_pace(&paused, NOW + 700).halvings, 2);
+        assert_eq!(
+            load_pace(&paused, NOW + HOUR).halvings,
+            1,
+            "the first one is an hour old"
+        );
+        assert_eq!(
+            load_pace(&paused, NOW + 600 + HOUR).halvings,
+            0,
+            "back to the full pace"
+        );
+        assert_eq!(load_pace(&paused, NOW + 2 * HOUR), Pace::default());
+
+        // The halved pace is what decide() holds a push to.
+        let ledger: Vec<Entry> = (0..30)
+            .map(|i| push(NOW - 10 - i, "o", &format!("r{i}"), Lane::Bulk))
             .collect();
+        let at = |pace: Pace| {
+            let w = World {
+                now: NOW,
+                ledger: &ledger,
+                kill_switch_set: false,
+                pace,
+            };
+            decide(
+                &Budgets {
+                    org_pushes_per_hour: 100,
+                    pushes_per_hour: 40,
+                    build_reserve_per_hour: 0,
+                    ..Budgets::default()
+                },
+                &w,
+                Lane::Bulk,
+                "o",
+                "new",
+                Kind::Push,
+            )
+        };
+        assert_eq!(
+            at(Pace::default()),
+            Ok(()),
+            "30 of 40 an hour used: free at the full pace"
+        );
+        assert_eq!(
+            at(Pace {
+                wait_until: 0,
+                halvings: 1
+            }),
+            Err(Deny::OverallHourly),
+            "30 of 20: held at half the pace"
+        );
+    }
+
+    #[test]
+    fn a_record_that_cannot_be_read_is_the_full_pace() {
+        let (_dir, paused) = pause_folder();
+        fs::write(paused.join(PACE_FILE), "not json").unwrap();
+        assert_eq!(load_pace(&paused, NOW), Pace::default());
+        assert_eq!(load_pace(&paused.join("missing"), NOW), Pace::default());
+        // and a new answer replaces the unreadable file
+        record_rate_limit(&paused, NOW, 60, "HTTP 429").unwrap();
+        assert_eq!(load_pace(&paused, NOW).halvings, 1);
+        // an answer whose hour and wait are over is dropped when the next one is written
+        record_rate_limit(&paused, NOW + 2 * HOUR, 60, "HTTP 429").unwrap();
+        assert_eq!(read_signals(&paused).len(), 1);
+    }
+
+    #[test]
+    fn an_organisation_the_probe_reads_as_flagged_is_reported_and_never_held() {
+        let (_dir, paused) = pause_folder();
+        assert!(flagged_orgs(&paused).is_empty(), "no probe file: none");
         fs::write(
             paused.parent().unwrap().join("flags.json"),
-            serde_json::Value::Object(body).to_string(),
+            r#"{"b":{"state":"flagged"},"a":{"state":"flagged"},"n":{"state":"normal"},"x":{"state":"absent"}}"#,
         )
         .unwrap();
-    }
-
-    /// Sets the modification time of a file or directory `age` seconds into the past.
-    fn age(path: &Path, seconds: u64) {
-        let when = SystemTime::now() - std::time::Duration::from_secs(seconds);
-        fs::File::open(path).unwrap().set_modified(when).unwrap();
+        assert_eq!(flagged_orgs(&paused), ["a", "b"]);
+        // Whatever the probe reads, a write is judged by the budgets, the kill switch and GitHub's own wait only.
+        let w = World {
+            now: NOW,
+            ledger: &[],
+            kill_switch_set: false,
+            pace: load_pace(&paused, NOW),
+        };
+        assert_eq!(
+            decide(&Budgets::default(), &w, Lane::Bulk, "a", "r", Kind::Push),
+            Ok(())
+        );
+        assert_eq!(
+            decide(&Budgets::default(), &w, Lane::Bulk, "a", "r", Kind::Create),
+            Ok(())
+        );
+        fs::write(paused.parent().unwrap().join("flags.json"), "garbage").unwrap();
+        assert!(flagged_orgs(&paused).is_empty());
     }
 
     #[test]
-    fn a_back_off_lasts_one_hourly_window_and_ends_by_itself() {
+    fn the_pause_records_of_the_old_gate_are_removed_and_the_pace_stays() {
         let (_dir, paused) = pause_folder();
-        assert_eq!(org_hold(&paused, "o", NOW), None);
-        pause(&paused, "o", NOW, "HTTP 429").unwrap();
+        fs::create_dir(paused.join("old-org")).unwrap();
+        fs::write(
+            paused.join("recorded-org"),
+            r#"{"since":1,"cause":"HTTP 429"}"#,
+        )
+        .unwrap();
+        record_rate_limit(&paused, NOW, 60, "HTTP 429").unwrap();
+        assert_eq!(clear_legacy_pauses(&paused), ["old-org", "recorded-org"]);
+        assert!(clear_legacy_pauses(&paused).is_empty());
         assert_eq!(
-            org_hold(&paused, "o", NOW + 1),
-            Some(OrgHold::Backoff { until: NOW + HOUR })
+            load_pace(&paused, NOW).halvings,
+            1,
+            "the pace record is not a pause record"
         );
-        assert_eq!(
-            org_hold(&paused, "o", NOW + HOUR - 1),
-            Some(OrgHold::Backoff { until: NOW + HOUR })
-        );
-        assert_eq!(
-            org_hold(&paused, "o", NOW + HOUR),
-            None,
-            "the window is over"
-        );
-        assert_eq!(
-            org_hold(&paused, "other", NOW + 1),
-            None,
-            "one organisation only"
-        );
-        // A second throttling answer starts the window again.
-        pause(&paused, "o", NOW + 100, "HTTP 403").unwrap();
-        assert_eq!(
-            org_hold(&paused, "o", NOW + HOUR),
-            Some(OrgHold::Backoff {
-                until: NOW + 100 + HOUR
-            })
-        );
-        assert_eq!(org_hold(&paused, "o", NOW + 100 + HOUR), None);
+        assert!(clear_legacy_pauses(&paused.join("missing")).is_empty());
     }
 
     #[test]
-    fn a_spent_record_is_removed_and_a_live_one_stays() {
+    fn a_configured_gate_reads_and_writes_the_same_record() {
         let (_dir, paused) = pause_folder();
-        pause(&paused, "spent", NOW, "HTTP 429").unwrap();
-        pause(&paused, "live", NOW + HOUR, "HTTP 429").unwrap();
-        assert_eq!(release_ended(&paused, NOW + HOUR), ["spent"]);
-        assert!(!paused.join("spent").exists());
-        assert!(paused.join("live").exists());
-        assert!(
-            release_ended(&paused, NOW + HOUR).is_empty(),
-            "nothing twice"
-        );
-        assert_eq!(release_ended(&paused, NOW + 2 * HOUR), ["live"]);
-    }
-
-    #[test]
-    fn a_record_of_the_old_form_ends_like_a_new_one() {
-        // Until now a pause was an empty directory that nothing removed; one older than its cause must not hold anything.
-        let (_dir, paused) = pause_folder();
-        fs::create_dir(paused.join("old")).unwrap();
-        fs::create_dir(paused.join("fresh")).unwrap();
-        fs::write(paused.join("touched"), "").unwrap();
-        age(&paused.join("old"), 3 * HOUR);
-        age(&paused.join("touched"), 3 * HOUR);
-        let now = unix_now();
-        assert_eq!(org_hold(&paused, "old", now), None);
-        assert_eq!(org_hold(&paused, "touched", now), None);
-        assert!(matches!(
-            org_hold(&paused, "fresh", now),
-            Some(OrgHold::Backoff { .. })
-        ));
-        assert_eq!(release_ended(&paused, now), ["old", "touched"]);
-        assert!(!paused.join("old").exists() && paused.join("fresh").exists());
-        // The throttling answer replaces an old-form directory by a record.
-        pause(&paused, "fresh", now, "HTTP 429").unwrap();
-        assert!(paused.join("fresh").is_file());
-    }
-
-    #[test]
-    fn an_organisation_github_reads_as_flagged_is_held_until_it_reads_normal() {
-        let (_dir, paused) = pause_folder();
-        // No probe result at all: nothing is held (the gate writes; a throttle would back it off).
-        assert_eq!(org_hold(&paused, "o", NOW), None);
-        probe_reads(&paused, &[("o", "flagged"), ("p", "normal")]);
-        assert_eq!(org_hold(&paused, "o", NOW), Some(OrgHold::Flagged));
-        assert_eq!(
-            org_hold(&paused, "o", NOW + 400 * DAY),
-            Some(OrgHold::Flagged)
-        );
-        assert_eq!(org_hold(&paused, "p", NOW), None, "one organisation only");
-        // The probe reads it normal again: the same call ends the hold, nobody removes anything.
-        probe_reads(&paused, &[("o", "normal"), ("p", "normal")]);
-        assert_eq!(org_hold(&paused, "o", NOW), None);
-        // Other readings hold nothing, and neither does a file that does not parse.
-        probe_reads(&paused, &[("o", "absent")]);
-        assert_eq!(org_hold(&paused, "o", NOW), None);
-        fs::write(paused.parent().unwrap().join("flags.json"), "{not json").unwrap();
-        assert_eq!(org_hold(&paused, "o", NOW), None);
-    }
-
-    #[test]
-    fn a_flagged_organisation_is_not_held_by_an_old_record_after_it_reads_normal() {
-        // The five records the flag probe wrote on the old form belong to organisations GitHub hides: the reading holds them, and
-        // the day it reads normal the leftover directory holds nothing.
-        let (_dir, paused) = pause_folder();
-        fs::create_dir(paused.join("o")).unwrap();
-        age(&paused.join("o"), 30 * 24 * HOUR);
-        probe_reads(&paused, &[("o", "flagged")]);
-        let now = unix_now();
-        assert_eq!(org_hold(&paused, "o", now), Some(OrgHold::Flagged));
-        assert_eq!(
-            release_ended(&paused, now),
-            ["o"],
-            "the leftover record goes"
-        );
-        assert_eq!(
-            org_hold(&paused, "o", now),
-            Some(OrgHold::Flagged),
-            "the reading still holds"
-        );
-        probe_reads(&paused, &[("o", "normal")]);
-        assert_eq!(org_hold(&paused, "o", now), None);
-    }
-
-    #[test]
-    fn the_holds_list_names_what_is_held_and_why() {
-        let (_dir, paused) = pause_folder();
-        probe_reads(&paused, &[("hidden", "flagged"), ("fine", "normal")]);
-        pause(&paused, "slow", NOW, "HTTP 429").unwrap();
-        pause(&paused, "spent", NOW - 2 * HOUR, "HTTP 429").unwrap();
-        let held = holds(&paused, NOW + 10);
-        assert_eq!(
-            held,
-            BTreeMap::from([
-                ("hidden".to_string(), OrgHold::Flagged),
-                ("slow".to_string(), OrgHold::Backoff { until: NOW + HOUR }),
-            ])
-        );
-        let text = serde_json::to_value(&held).unwrap();
-        assert_eq!(text["hidden"]["hold"], "flagged");
-        assert_eq!(text["slow"]["until"], NOW + HOUR);
-    }
-
-    #[test]
-    fn a_configured_gate_asks_the_same_question() {
-        let (dir, paused) = pause_folder();
         let config = Config {
             budgets: Budgets::default(),
-            repos: BTreeMap::new(),
-            state_dir: dir.path().join("state"),
-            paused_dir: paused,
-            kill_switch: dir.path().join("kill"),
             quiet_fill: true,
             hold_tags: false,
             max_prune: 10,
+            repos: BTreeMap::new(),
+            state_dir: "/s".into(),
+            paused_dir: paused,
+            kill_switch: "/k".into(),
             sync_hint: None,
         };
-        assert!(!config.org_paused("o", NOW));
-        config.pause("o", NOW, "HTTP 429").unwrap();
-        assert!(config.org_paused("o", NOW + 1));
-        assert!(!config.org_paused("o", NOW + HOUR));
+        assert_eq!(config.pace(NOW), Pace::default());
+        config.record_rate_limit(NOW, 120, "HTTP 403").unwrap();
+        assert_eq!(
+            config.pace(NOW + 1),
+            Pace {
+                wait_until: NOW + 120,
+                halvings: 1
+            }
+        );
+        assert_eq!(config.pace(NOW + 120).wait_until, 0);
     }
 
-    /// Every budget hold ends when its own window ends, with no step by anybody: the verdict is a function of the ledger and the clock.
     #[test]
     fn every_budget_hold_ends_when_its_window_ends() {
         let t = NOW;
@@ -1675,7 +1817,7 @@ mod tests {
                 now,
                 ledger,
                 kill_switch_set: false,
-                org_paused: false,
+                pace: Pace::default(),
             };
             decide(&Budgets::default(), &world, lane, org, repo, kind)
         };

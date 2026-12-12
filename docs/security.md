@@ -36,9 +36,10 @@ carries because its primary does ([native mirrors](native-mirrors.md)).
   constant time, before anything is parsed: `cfrg/src/serve.rs` (the land lane) and `cfrg-serve/src/verify.rs` (the receiver)
   (`verify_signature`, `constant_time_eq`); tests `hmac_matches_the_rfc_4231_vectors`
   and `signatures_are_verified_exactly`.
-* Least write scope: GitHub writes go through one gate with a kill switch, a
-  pause per organisation on the first 403/429/402 answer, and a ledger written
-  before each mutation ([gate](gate.md)).
+* Least write scope: GitHub writes go through one gate with a kill switch,
+  GitHub's own rate-limit wait (nothing is written before the time GitHub names,
+  and the pace is halved for the next hour), and a ledger written before each
+  mutation ([gate](gate.md)).
 
 ## 3. Outside contributions and take-in after review
 

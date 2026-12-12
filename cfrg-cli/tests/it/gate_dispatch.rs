@@ -1,5 +1,5 @@
-//! `cfrg gate dispatch` without network: dry runs, lane and config validation, the kill switch and paused
-//! organisations, and the workflow/ref/input limits.
+//! `cfrg gate dispatch` without network: dry runs, lane and config validation, the kill switch, GitHub's wait
+//! and the workflow/ref/input limits.
 use serde_json::{json, Value};
 use std::{
     fs,
@@ -116,16 +116,31 @@ fn the_gate_kill_switch_refuses_before_any_credential_or_call() {
 }
 
 #[test]
-fn the_gate_refuses_a_paused_organisation() {
+fn the_gate_refuses_while_github_asks_for_a_wait() {
     let (_tmp, root) = setup();
-    fs::create_dir_all(root.join("paused/o")).unwrap();
+    fs::create_dir_all(root.join("paused")).unwrap();
+    let t = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    fs::write(
+        root.join("paused/pace.json"),
+        format!(
+            r#"[{{"at":{t},"wait_until":{},"cause":"HTTP 429"}}]"#,
+            t + 600
+        ),
+    )
+    .unwrap();
     let out = gate(
         &root,
         &["dispatch", "o/build", "ci.yml", "main", "--execute"],
     );
     assert!(!out.status.success());
     let report: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(report["verdict"], "organisation is paused");
+    assert!(report["verdict"]
+        .as_str()
+        .unwrap()
+        .starts_with("GitHub asked to wait"));
     assert!(!root.join("state/ledger.jsonl").exists());
 }
 

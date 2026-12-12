@@ -129,7 +129,7 @@ pub fn delete_repo(
         now,
         ledger: &entries,
         kill_switch_set: config.kill_switch.exists(),
-        org_paused: config.org_paused(org, now),
+        pace: config.pace(now),
     };
     if let Err(deny) = gate::decide(
         &config.budgets,

@@ -1234,13 +1234,12 @@ fn transfer_one(
                 .is_some_and(|p| p.exists())
             {
                 Some("gate-kill-switch".into())
-            } else if [old_owner, new_owner].iter().any(|org| {
-                options
-                    .github_paused_dir
-                    .as_ref()
-                    .is_some_and(|dir| cfrg::gate::org_paused_now(dir, org))
-            }) {
-                Some("gate-paused".into())
+            } else if options
+                .github_paused_dir
+                .as_ref()
+                .is_some_and(|dir| cfrg::gate::rate_limited_now(dir))
+            {
+                Some("gate-rate-limited".into())
             } else if write
                 && match flagged_orgs_strict(options.github_gate_catalog.as_deref()) {
                     Err(error) => {
@@ -2095,7 +2094,7 @@ mod tests {
     }
 
     #[test]
-    fn a_github_transfer_waits_for_a_kill_switch_a_paused_organisation_and_its_pacing() {
+    fn a_github_transfer_waits_for_a_kill_switch_githubs_wait_and_its_pacing() {
         let dir = tempfile::tempdir().unwrap();
         let dest = github_destination();
         let kill = dir.path().join("kill");
@@ -2111,12 +2110,14 @@ mod tests {
             matches!(&outcome, Transfer::Blocked { reason, .. } if reason.contains("gate-kill-switch"))
         );
         std::fs::remove_file(&kill).unwrap();
+        // An organisation entry of the old gate holds nothing; GitHub's own wait does, and only until its time.
         std::fs::write(paused.join("old-org"), "").unwrap();
+        cfrg::gate::record_rate_limit(&paused, cfrg::gate::unix_now(), 600, "HTTP 429").unwrap();
         let outcome = transfer_one(&mut io, &options, &dest, "old-org/app", true).unwrap();
         assert!(
-            matches!(&outcome, Transfer::Blocked { reason, .. } if reason.contains("gate-paused"))
+            matches!(&outcome, Transfer::Blocked { reason, .. } if reason.contains("gate-rate-limited"))
         );
-        std::fs::remove_file(paused.join("old-org")).unwrap();
+        std::fs::remove_file(paused.join(cfrg::gate::PACE_FILE)).unwrap();
         // A transfer that is not yet due is reported, never slept on.
         io.state.next_github_transfer = cfrg::native::http::now().unwrap() + 170;
         let outcome = transfer_one(&mut io, &options, &dest, "old-org/app", true).unwrap();

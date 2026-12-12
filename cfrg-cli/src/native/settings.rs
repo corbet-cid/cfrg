@@ -97,7 +97,7 @@ fn declared_exception(
 }
 
 /// Whether a copy in this state leaves the run incomplete. A declared hold (`held-by-declaration`), an empty primary (`empty`) and the gate's own
-/// states (`waiting-for-gate`, `gate-paused`, `gate-kill-switch`) are not findings; the write budget is a pacing limit
+/// states (`waiting-for-gate`, `gate-rate-limited`, `gate-kill-switch`) are not findings; the write budget is a pacing limit
 /// that still means copies are out of line, so it stays one until it has drained.
 fn is_finding(state: &str) -> bool {
     matches!(state, "planned" | "absent" | "write-budget-spent")
@@ -121,7 +121,7 @@ fn services_digest(rows: &[Value], lag: &pace::Lag, now: u64, stopped: &[&str]) 
             service.into(),
             json!({
                 "in_line": count(&["converged", "applied"]),
-                "waiting": count(&["empty", "waiting-for-gate", "gate-paused", "gate-kill-switch", "write-budget-spent", "planned", "stopped-by-service", "pending"]),
+                "waiting": count(&["empty", "waiting-for-gate", "gate-rate-limited", "gate-kill-switch", "write-budget-spent", "planned", "stopped-by-service", "pending"]),
                 "failing": count(&["absent", "error", "drift"]),
                 "pending": pending,
                 "oldest_age_seconds_max": oldest,
@@ -144,7 +144,7 @@ fn digest(rows: &[Value]) -> Value {
         "absent": in_state(&["absent"]),
         "declared": in_state(&["held-by-declaration"]),
         "empty": in_state(&["empty"]),
-        "waiting_for_gate": in_state(&["waiting-for-gate", "gate-paused", "gate-kill-switch"]),
+        "waiting_for_gate": in_state(&["waiting-for-gate", "gate-rate-limited", "gate-kill-switch"]),
         "write_budget_spent": in_state(&["write-budget-spent"]),
         "stopped_by_service": in_state(&["stopped-by-service"]),
     })
@@ -508,7 +508,6 @@ pub fn run(options: &Options) -> Result<()> {
                 if let Some(why) = refused(
                     options,
                     provider,
-                    &org,
                     hold.as_deref(),
                     written,
                     budget,
@@ -579,9 +578,8 @@ pub fn run(options: &Options) -> Result<()> {
                         value["source"].as_str().unwrap_or_default()
                     );
                     match state {
-                        "planned" | "write-budget-spent" | "gate-paused" | "gate-kill-switch" => {
-                            lag.observe(&key, true, started)
-                        }
+                        "planned" | "write-budget-spent" | "gate-rate-limited"
+                        | "gate-kill-switch" => lag.observe(&key, true, started),
                         "converged" | "applied" => lag.observe(&key, false, started),
                         _ => {}
                     }
@@ -747,11 +745,10 @@ fn copy_host(provider: Provider, origin: &str) -> String {
     }
 }
 
-/// Why a write must wait, if it must. GitHub honours the write gate's files.
+/// Why a write must wait, if it must. GitHub honours the write gate's kill switch and GitHub's own wait.
 fn refused(
     options: &Options,
     provider: Provider,
-    org: &str,
     hold: Option<&str>,
     written: usize,
     budget: usize,
@@ -771,9 +768,9 @@ fn refused(
         if options
             .github_paused_dir
             .as_ref()
-            .is_some_and(|dir| cfrg::gate::org_paused_now(dir, org))
+            .is_some_and(|dir| cfrg::gate::rate_limited_now(dir))
         {
-            return Some("gate-paused");
+            return Some("gate-rate-limited");
         }
     }
     (written >= budget || service_spent).then_some("write-budget-spent")
@@ -855,7 +852,7 @@ mod tests {
             "held-by-declaration",
             "empty",
             "waiting-for-gate",
-            "gate-paused",
+            "gate-rate-limited",
             "gate-kill-switch",
             "converged",
         ] {
@@ -946,7 +943,7 @@ mod tests {
             "empty",
             "empty",
             "waiting-for-gate",
-            "gate-paused",
+            "gate-rate-limited",
             "write-budget-spent",
             "converged",
         ]
