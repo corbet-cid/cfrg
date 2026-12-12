@@ -6,6 +6,19 @@ All notable changes are recorded here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+- `cfrg-serve`: `/hooks/rebasered` read the repository of an `action_run_success` from the top level of the payload, where
+  Forgejo does not put it (the payload is `action`, `run`, `prior_status`): no green run ever planned a pass. It reads
+  `run.repository.full_name` now.
+
+### Changed
+- `cfrg-serve`: `/hooks/rebasered` plans a pass for a green run only when the run can have changed what the pass acts on:
+  a run of the repository's default branch (`run.prettyref` equals `run.repository.default_branch`) or of a tag (the full
+  `ref` of the original event in `run.event_payload` is `refs/tags/...`, or it is a tag creation or a release). A green run of
+  a pull request, of a `queue-batch/*` or `hold/*` branch or of any other branch plans nothing and is not queued, so it cannot
+  shadow a real event of the same repository; each one is logged as `filtered` with the repository, the ref and the running
+  total since the start.
+
 ## [0.5.0]
 
 ### Added
