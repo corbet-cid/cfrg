@@ -2951,7 +2951,10 @@ mod tests {
         let broken =
             json!({"remote_address":"https://gitlab.com/g/repo.git","last_error":"push failed"});
         let wanted = |p: &[&str]| p.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        assert!(stale_by_mirrors(&wanted(&["ws/repo"]), &[ok.clone()]));
+        assert!(stale_by_mirrors(
+            &wanted(&["ws/repo"]),
+            std::slice::from_ref(&ok)
+        ));
         assert!(!stale_by_mirrors(
             &wanted(&["ws/repo", "g/repo"]),
             &[ok.clone(), broken]

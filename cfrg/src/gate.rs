@@ -117,6 +117,9 @@ pub enum Kind {
     ActionsRun,
     /// A repository deleted on GitHub (`cfrg gate delete-repo`).
     Delete,
+    /// A repository renamed on GitHub (`cfrg gate rename`). It is paced by the creation budgets and the creation gap, and every
+    /// rename counts there like a creation, so renaming a family of repositories never outruns the ramp of creating them.
+    Rename,
 }
 
 /// One mutation (or reservation of one) that the gate has performed.
@@ -458,8 +461,17 @@ fn count(world: &World<'_>, window: u64, kind: Kind, org: Option<&str>) -> u64 {
     world
         .ledger
         .iter()
-        .filter(|e| e.ts > since && e.kind == kind && org.is_none_or(|o| e.org == o))
+        .filter(|e| e.ts > since && same_budget(e.kind, kind) && org.is_none_or(|o| e.org == o))
         .count() as u64
+}
+
+/// The kinds that draw on one budget: a rename is counted with the creations.
+fn same_budget(entry: Kind, asked: Kind) -> bool {
+    entry == asked
+        || matches!(
+            (entry, asked),
+            (Kind::Create | Kind::Rename, Kind::Create | Kind::Rename)
+        )
 }
 
 fn count_lane(world: &World<'_>, window: u64, lane: Lane) -> u64 {
@@ -491,7 +503,7 @@ pub fn decide(
     let paced = budgets.paced(world.pace.halvings);
     let budgets = &paced;
     match kind {
-        Kind::Create => {
+        Kind::Create | Kind::Rename => {
             let org_cap = budgets
                 .new_repos_per_day_by_org
                 .get(org)
@@ -506,7 +518,7 @@ pub fn decide(
             let last = world
                 .ledger
                 .iter()
-                .filter(|e| e.kind == Kind::Create)
+                .filter(|e| same_budget(e.kind, Kind::Create))
                 .map(|e| e.ts)
                 .max();
             if let Some(last) = last {
@@ -966,7 +978,13 @@ mod tests {
         let b = Budgets::default();
         let mut w = world(&[]);
         w.kill_switch_set = true;
-        for kind in [Kind::Push, Kind::Create, Kind::ActionsRun, Kind::Delete] {
+        for kind in [
+            Kind::Push,
+            Kind::Create,
+            Kind::ActionsRun,
+            Kind::Delete,
+            Kind::Rename,
+        ] {
             assert_eq!(
                 decide(&b, &w, Lane::Build, "o", "r", kind),
                 Err(Deny::KillSwitch)
@@ -1593,7 +1611,13 @@ mod tests {
         record_rate_limit(&paused, NOW, 90, "HTTP 429").unwrap();
         let pace = load_pace(&paused, NOW + 1);
         assert_eq!(pace.wait_until, NOW + 90);
-        for kind in [Kind::Push, Kind::Create, Kind::ActionsRun, Kind::Delete] {
+        for kind in [
+            Kind::Push,
+            Kind::Create,
+            Kind::ActionsRun,
+            Kind::Delete,
+            Kind::Rename,
+        ] {
             let held = World {
                 now: NOW + 89,
                 ledger: &[],
@@ -1950,6 +1974,36 @@ mod tests {
                 at(&ledger, ends, lane, org, repo, kind),
                 Ok(()),
                 "{name} ends by itself when its window does"
+            );
+        }
+    }
+    #[test]
+    fn a_rename_is_counted_with_the_creations() {
+        let rename = |ts| Entry {
+            ts,
+            kind: Kind::Rename,
+            org: "o".into(),
+            repo: "r".into(),
+            lane: Lane::Bulk,
+        };
+        let three = [rename(NOW - 7000), rename(NOW - 6000), rename(NOW - 5000)];
+        let b = Budgets::default();
+        // three renames use the organisation's three creations of the day, for a creation and for a rename alike
+        for kind in [Kind::Create, Kind::Rename] {
+            assert_eq!(
+                verdict(&three, Lane::Bulk, "o", "n", kind),
+                Err(Deny::NewReposOrgDaily)
+            );
+            assert_eq!(verdict(&three, Lane::Bulk, "p", "n", kind), Ok(()));
+        }
+        // the gap after a rename holds a creation and a rename for `create_min_gap_secs`
+        let fresh = [rename(NOW - 100)];
+        for kind in [Kind::Create, Kind::Rename] {
+            assert_eq!(
+                verdict(&fresh, Lane::Bulk, "o", "n", kind),
+                Err(Deny::CreateGap {
+                    wait: b.create_min_gap_secs - 100
+                })
             );
         }
     }

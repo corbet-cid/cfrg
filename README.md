@@ -39,6 +39,7 @@ documented ([switch](docs/switch.md)) but cfrg is designed around Forgejo.
 | GitHub copies fed through one paced writer with budgets, kill switch and ledger | built | [gate](docs/gate.md); tests in `cfrg-cli/tests/it/gate_*.rs` |
 | Merge only exact green commits into the primary | built | [land](docs/land.md) |
 | Webhook-driven long-running mode for landing and mirror verification (`cfrg serve`) | built | [serve](docs/serve.md); `cfrg/src/serve.rs` tests |
+| Rename a repository: generated map, deterministic rewrite of every reference, paced GitHub rename | built | [rename](docs/rename.md); tests in `cfrg-cli/tests/it/rename_tree.rs`, `gate_rename.rs` |
 | Release publication by commit and hash | built | [release](docs/release.md) |
 | Opt-in import of GitLab merge requests as WIP pull requests on the primary | built, experimental | [contribution bridge](docs/pr-bridge.md); `cfrg/src/bridge/tests.rs`, `cfrg-cli/tests/it/pr_bridge_cli.rs` |
 | Projects that are not ours are never mirrored or relayed | built | [contributed](docs/contributed.md); `cfrg/src/contributed.rs` |

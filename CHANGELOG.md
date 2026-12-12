@@ -18,6 +18,11 @@ All notable changes are recorded here. The format follows
   record ([gate](docs/gate.md)). `docs/gate.md` states how far below GitHub's documented limits the budgets in use are.
 
 ### Added
+- `cfrg rename`: the deterministic text side of renaming repositories. `map` generates the rename map from a list of repositories;
+  `tree` rewrites every reference in checkouts (a dry run unless `--apply`, `--check` for a failing check), with a proven
+  `flake.lock` rewrite that touches nothing but `url` strings ([rename](docs/rename.md)).
+- `cfrg gate rename`: renames one GitHub copy at the creation pace (shared creation budgets and gap, kill switch, rate-limit wait,
+  nothing written unless the reads agree) ([rename](docs/rename.md)).
 - Adapter capability `transfer`: a namespace change of a destination is moved by `plan` (`transfer-planned`) and
   `reconcile --apply` (`transferred`) instead of being reported `rename-blocked`. GitLab uses the project transfer, GitHub the
   repository transfer behind the write gate, Bitbucket creates the repository in the target workspace, mirrors it, compares every

@@ -83,6 +83,18 @@ enum Action {
         #[arg(long)]
         execute: bool,
     },
+    /// Rename one GitHub copy in its organisation (after its Forgejo primary was renamed), at the creation pace: it draws on the
+    /// creation budgets and gap, stops for the kill switch and GitHub's wait, and writes nothing unless the old name exists, the new
+    /// one does not and the copy is not archived. Either name must be listed. A dry run (reading GitHub, writing nothing) without --execute.
+    Rename {
+        /// `org/old` as GitHub has it today.
+        repository: String,
+        /// The new repository name (same organisation).
+        #[arg(long)]
+        to: String,
+        #[arg(long)]
+        execute: bool,
+    },
     /// Delete one OLD PRIVATE GitHub repository named in the delete allowlist, if its default-branch head still equals the listed
     /// commit. Refuses a public repository, an unlisted one and a changed head. A dry run (verifying everything, deleting nothing)
     /// without --execute.
@@ -174,6 +186,18 @@ pub fn run(options: Options) -> Result<()> {
             &inputs,
             execute,
         )?,
+        Action::Rename {
+            repository,
+            to,
+            execute,
+        } => crate::github_rename::rename_repo(
+            &config,
+            &options.token_env,
+            &options.api,
+            &repository,
+            &to,
+            execute,
+        )?,
         Action::DeleteRepo {
             repository,
             allowlist,
@@ -226,6 +250,8 @@ fn status(config: &Config) -> Result<Value> {
         "pushes": {"hour": count(&entries, hour, Kind::Push), "hour_budget": b.pushes_per_hour,
                    "day": count(&entries, day, Kind::Push), "day_budget": b.pushes_per_day},
         "created": {"day": count(&entries, day, Kind::Create), "day_budget": b.new_repos_per_day},
+        // A rename is counted with the creations (`created` above includes none of them; both draw on the creation budgets).
+        "renamed": {"day": count(&entries, day, Kind::Rename), "day_budget": b.new_repos_per_day},
         "actions_runs": {"day": count(&entries, day, Kind::ActionsRun), "day_budget": b.actions_runs_per_day},
     }))
 }

@@ -25,12 +25,14 @@ mod contents;
 mod daily;
 mod delete;
 mod gate;
+mod github_rename;
 mod land;
 mod metrics;
 mod native;
 mod observe;
 mod relay;
 mod release;
+mod rename;
 mod resolve;
 mod serve;
 mod switch;
@@ -52,6 +54,8 @@ enum Action {
     Native(native::Options),
     /// The GitHub write gate: budgets, queue, coalescing, priority lane, kill switch.
     Gate(gate::Options),
+    /// Rename repositories in text: generate a rename map, rewrite every reference in checkouts (dry run unless --apply).
+    Rename(rename::Options),
     /// Land a pushed branch: only the exact green commit reaches the default branch.
     Land(land::Options),
     /// Publish a build artifact for an exact commit; consumers fetch it by URL and hash.
@@ -421,6 +425,7 @@ fn run(action: Action) -> Result<()> {
         Action::Native(options) => native::run(options)?,
         Action::Gate(options) => gate::run(options)?,
         Action::Land(options) => land::run(options)?,
+        Action::Rename(options) => rename::run(options)?,
         Action::Release(options) => release::run(options)?,
         Action::Observe(options) => observe::run(options)?,
         Action::Daily(options) => daily::run(options)?,
