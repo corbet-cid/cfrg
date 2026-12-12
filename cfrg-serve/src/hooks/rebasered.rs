@@ -165,6 +165,27 @@ mod tests {
     }
 
     #[test]
+    fn several_repositories_are_one_job_each_and_a_repeat_is_a_duplicate() {
+        let run_of = |repo: &str| {
+            let mut p = green("push", "main", None);
+            p["run"]["repository"]["full_name"] = json!(repo);
+            plan(&h("action_run_success"), &p).unwrap()
+        };
+        let (queue, _slow, _fast, mut jobs) = super::super::Queue::new();
+        let states: Vec<_> = ["o/a", "o/b", "o/a"]
+            .iter()
+            .map(|r| queue.enqueue(run_of(r)))
+            .collect();
+        assert_eq!(states, ["queued", "queued", "duplicate"]);
+        let (a, b) = (jobs.try_recv().unwrap(), jobs.try_recv().unwrap());
+        assert_eq!(
+            (a.args, b.args),
+            (vec!["o/a".to_owned()], vec!["o/b".to_owned()])
+        );
+        assert!(jobs.try_recv().is_err()); // an event that is filtered out queues nothing, so no job at all
+    }
+
+    #[test]
     fn a_green_run_that_can_change_nothing_plans_nothing_and_is_counted() {
         let drops = [
             green(

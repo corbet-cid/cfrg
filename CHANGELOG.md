@@ -18,6 +18,11 @@ All notable changes are recorded here. The format follows
   a pull request, of a `queue-batch/*` or `hold/*` branch or of any other branch plans nothing and is not queued, so it cannot
   shadow a real event of the same repository; each one is logged as `filtered` with the repository, the ref and the running
   total since the start.
+- `cfrg-serve`: `/hooks/replicate` names the repository the push happened in: one queue key per repository and the command is
+  called with `OWNER/REPO` appended (it was one key for every push and no argument). Pushes to one repository still coalesce into
+  one run, pushes to different repositories are separate keys, and the command called without a repository is the full sweep (a
+  scheduled run keeps it as the net). `/hooks/rebasered` already carried the repository; the deployment hands the set of
+  repositories recorded since its last take to the job, so a job's length follows the size of the change.
 
 ## [0.5.0]
 
