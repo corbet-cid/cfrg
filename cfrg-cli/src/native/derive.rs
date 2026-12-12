@@ -47,15 +47,22 @@ fn source_of(item: &Value) -> Result<Source> {
     })
 }
 
-/// Every repository the token sees, or the one repository `only`.
+/// Every repository the token sees, or the one repository `only`. A declared `only` is asked for by its immutable id
+/// (`only_id`, the row's `source_id`), so a repository renamed on Forgejo since the placement was written is still found
+/// (asking by the old path answers HTTP 301).
 pub fn list_sources(
     io: &mut dyn Transport,
     endpoint: &Endpoint,
     only: Option<&str>,
+    only_id: Option<u64>,
 ) -> Result<Vec<Source>> {
     if let Some(path) = only {
         cfrg::native::path(path, false)?;
-        let response = get(io, endpoint, format!("/api/v1/repos/{path}"))?;
+        let address = match only_id {
+            Some(id) => format!("/api/v1/repositories/{id}"),
+            None => format!("/api/v1/repos/{path}"),
+        };
+        let response = get(io, endpoint, address)?;
         if response.status == 404 {
             return Ok(Vec::new());
         }
@@ -87,6 +94,41 @@ pub fn list_sources(
         }
     }
     Err("Forgejo repository pagination bound exceeded".into())
+}
+
+/// The declared row a selected `path` means: the row of that path or, for a path the placement does not carry, the row
+/// whose `source_id` is that repository's id on Forgejo now (renamed since the placement was written: either name
+/// selects it). Any other path is returned unchanged. Reads only.
+pub fn declared_selection(
+    io: &mut dyn Transport,
+    placement: &Placement,
+    path: &str,
+) -> Result<String> {
+    if placement.repositories.iter().any(|r| r.path == path) {
+        return Ok(path.to_string());
+    }
+    cfrg::native::path(path, false)?;
+    let response = get(io, &placement.source, format!("/api/v1/repos/{path}"))?;
+    if response.status != 200 {
+        return Ok(path.to_string());
+    }
+    let id = response.body["id"].as_u64();
+    Ok(
+        match placement
+            .repositories
+            .iter()
+            .find(|r| Some(r.source_id) == id)
+        {
+            Some(row) => {
+                eprintln!(
+                    "{}",
+                    json!({"event": "selected-by-id", "selected": path, "declared": row.path, "source_id": row.source_id})
+                );
+                row.path.clone()
+            }
+            None => path.to_string(),
+        },
+    )
 }
 
 /// Lowercase logins of the forge's organisations.
@@ -255,7 +297,14 @@ pub fn apply(
         return Ok(Vec::new());
     }
     let endpoint = placement.source.clone();
-    let listing = list_sources(io, &endpoint, only)?;
+    let only_id = only.and_then(|path| {
+        placement
+            .repositories
+            .iter()
+            .find(|r| r.path == path)
+            .map(|r| r.source_id)
+    });
+    let listing = list_sources(io, &endpoint, only, only_id)?;
     let organizations = list_organizations(io, &endpoint)?;
     let before = placement.repositories.len();
     let outcome: Outcome = resolve(placement, &listing, &organizations, &mut |s| {
@@ -333,6 +382,61 @@ mod tests {
                 body: Value::Null,
             })
         }
+    }
+
+    /// A forge on which repository 7 was renamed from `team/old` to `team/new`: the old path answers HTTP 301.
+    struct Renamed {
+        requests: Vec<String>,
+    }
+
+    impl Transport for Renamed {
+        fn send(&mut self, request: Request) -> Result<Response> {
+            self.requests.push(request.path.clone());
+            let source = json!({"id": 7, "full_name": "team/new", "private": true, "default_branch": "main"});
+            let (status, body) = match request.path.as_str() {
+                "/api/v1/repos/team/old" => (301, Value::Null),
+                "/api/v1/repos/team/new" | "/api/v1/repositories/7" => (200, source),
+                "/api/v1/repos/team/stray" => (200, json!({"id": 9, "full_name": "team/stray"})),
+                _ => (404, Value::Null),
+            };
+            Ok(Response { status, body })
+        }
+    }
+
+    #[test]
+    fn a_renamed_declared_repository_is_selected_and_listed_by_its_id() {
+        let document = json!({"schema": 1, "source": {"origin": "https://forge.example", "token_env": "F"},
+            "repositories": [{"path": "team/old", "source_id": 7, "private": true, "default_branch": "main",
+                "content": "native-git", "hold": null, "destinations": []}]});
+        let placement = Placement::from_document(document.to_string().as_bytes()).unwrap();
+        let mut forge = Renamed {
+            requests: Vec::new(),
+        };
+        // The declared path needs no request; the new name finds the declared row by the id it has on the forge.
+        assert_eq!(
+            declared_selection(&mut forge, &placement, "team/old").unwrap(),
+            "team/old"
+        );
+        assert!(forge.requests.is_empty());
+        assert_eq!(
+            declared_selection(&mut forge, &placement, "team/new").unwrap(),
+            "team/old"
+        );
+        // A repository that no row declares, or one the forge does not know, stays as it was asked for.
+        for other in ["team/stray", "team/absent"] {
+            assert_eq!(
+                declared_selection(&mut forge, &placement, other).unwrap(),
+                other
+            );
+        }
+        // Asked for by its id, the declared repository is found under the name it has now; by its old path it is not.
+        let found = list_sources(&mut forge, &placement.source, Some("team/old"), Some(7)).unwrap();
+        assert_eq!((found[0].id, found[0].path.as_str()), (7, "team/new"));
+        assert!(list_sources(&mut forge, &placement.source, Some("team/old"), None).is_err());
+        assert_eq!(
+            forge.requests.last().map(String::as_str),
+            Some("/api/v1/repos/team/old")
+        );
     }
 
     #[test]

@@ -265,6 +265,12 @@ fn execute(options: &Options) -> Result<(Vec<Value>, bool, Result<()>)> {
     let mut io = creds.open(&options.state, options.apply)?;
     // `--provider copy` runs the copy pass alone; it covers every repository the forge lists, declared or not.
     let copy_only = options.provider.as_deref() == Some("copy");
+    // A repository renamed on Forgejo is selected under its old or its new name: the declared row is found by the
+    // primary's immutable id, and the pass below reports `source-renamed` and follows the name it has now.
+    let selected = match options.repository.as_deref() {
+        Some(path) if !copy_only => Some(derive::declared_selection(&mut io, &placement, path)?),
+        other => other.map(String::from),
+    };
     let mut report = Vec::new();
     // The derived default copies of every listed repository that is not declared (placement `derive`).
     if !copy_only {
@@ -272,12 +278,12 @@ fn execute(options: &Options) -> Result<(Vec<Value>, bool, Result<()>)> {
             &creds,
             &mut placement,
             &mut io,
-            options.repository.as_deref(),
+            selected.as_deref(),
         )?);
         placement.validate()?;
     }
     if !copy_only
-        && options.repository.as_ref().is_some_and(|path| {
+        && selected.as_ref().is_some_and(|path| {
             !placement.repositories.iter().any(|r| r.path == *path)
             // Forgejo paths are case-insensitive and the contributed list is held in lowercase.
             && !contributed_paths.iter().any(|p| p.eq_ignore_ascii_case(path))
@@ -303,16 +309,12 @@ fn execute(options: &Options) -> Result<(Vec<Value>, bool, Result<()>)> {
                 &contributed_paths,
                 options.operation,
                 options.apply,
-                options.repository.as_deref(),
+                selected.as_deref(),
                 &mut report,
             );
         }
         for declared in placement.repositories.iter().filter(|_| !copy_only) {
-            if options
-                .repository
-                .as_ref()
-                .is_some_and(|path| *path != declared.path)
-            {
+            if selected.as_ref().is_some_and(|path| *path != declared.path) {
                 continue;
             }
             if placement.primary_of(&declared.path) != placement.source.origin.trim_end_matches('/')

@@ -575,21 +575,34 @@ pub fn plan(options: &Options, exe: &Path) -> Vec<Step> {
     ]
 }
 
-/// The steps named by `only` (all when empty); with a repository, every `cfrg native` step is limited to it.
+/// The steps named by `only` (all when empty); with a repository, every `cfrg native` step is limited to it, the
+/// parallel settings sweeps included (without it each sweep covers every repository).
 pub fn select(steps: Vec<Step>, only: &[String], repository: Option<&str>) -> Vec<Step> {
     steps
         .into_iter()
         .filter(|step| only.is_empty() || only.iter().any(|name| name == step.name))
         .map(|mut step| {
-            if let (Some(repository), Action::Command { args, .. }) = (repository, &mut step.action)
-            {
-                if args.first().map(String::as_str) == Some("native") {
-                    args.extend(["--repository".into(), repository.to_owned()]);
-                }
+            if let Some(repository) = repository {
+                limit_to(&mut step.action, repository);
             }
             step
         })
         .collect()
+}
+
+/// Limits every `cfrg native` command of `action` to one repository.
+fn limit_to(action: &mut Action, repository: &str) {
+    match action {
+        Action::Command { args, .. } if args.first().map(String::as_str) == Some("native") => {
+            args.extend(["--repository".into(), repository.to_owned()]);
+        }
+        Action::Parallel(actions) => {
+            for action in actions {
+                limit_to(action, repository);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn unix_now() -> u64 {
@@ -787,6 +800,34 @@ mod tests {
         }
         // Without both, nothing changes.
         assert_eq!(select(steps.clone(), &[], None).len(), steps.len());
+    }
+
+    #[test]
+    fn a_repository_limits_every_settings_sweep_and_dry_writes_nothing() {
+        // `/hooks/place --repository o/r [--dry]`: each parallel settings sweep covers o/r alone, not every repository.
+        let dir = tempfile::tempdir().unwrap();
+        let gate = tempfile::tempdir().unwrap();
+        gate_world(dir.path(), gate.path(), true);
+        for dry in [false, true] {
+            let mut o = options(dir.path(), dry);
+            o.gate_dir = gate.path().to_owned();
+            let chosen = select(
+                plan(&o, Path::new("/bin/cfrg")),
+                &["native".into(), "settings".into()],
+                Some("o/r"),
+            );
+            let Action::Parallel(sweeps) = &chosen[1].action else {
+                panic!("settings must run")
+            };
+            assert_eq!(sweeps.len(), 3);
+            for sweep in sweeps {
+                let Action::Command { args, .. } = sweep else {
+                    panic!("a sweep is a command")
+                };
+                assert!(args.windows(2).any(|w| w == ["--repository", "o/r"]));
+                assert_eq!(args.contains(&"--apply".to_string()), !dry);
+            }
+        }
     }
 
     #[test]

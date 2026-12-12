@@ -6,6 +6,16 @@ All notable changes are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.3.1]
+
+### Fixed
+- A repository renamed on Forgejo since the placement was written is placed under either name: `cfrg native --repository`
+  (and `cfrg daily --repository`, the `/hooks/place` route) selects the declared row by the primary's immutable id
+  (`source_id`) when the given path is not declared, and the one-repository listing of the derived pass asks for a declared
+  repository by its id. Before, the new name was refused as not declared and the old one failed the run with HTTP 301.
+- `cfrg daily --repository` limits the parallel settings sweeps to that repository too; each sweep covered every repository
+  before. A dry run (`--dry`) already wrote nothing and still does not.
+
 ## [0.3.0]
 
 ### Changed
