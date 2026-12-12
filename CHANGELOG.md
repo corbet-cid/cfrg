@@ -4,6 +4,18 @@ All notable changes are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project follows
 [Semantic Versioning](https://semver.org/); while it is below 1.0 a minor version may change behaviour.
 
+## [0.5.2]
+
+### Added
+- `cfrg-serve`: a configuration key `replicate_list`, the path of a JSON file with an array of `OWNER/REPO`. `/hooks/replicate`
+  drops a push to any repository that is not on the list, as `/hooks/rebasered` drops a green run it filters: the answer is
+  `200 ignored`, nothing is queued, and the line in the log is `filtered` with the repository and the running total since the
+  start. The replication covers only a few repositories, so every push to the others started a run that ended with nothing to do.
+  The file is read at each event (a mounted ConfigMap that changes is followed without a restart) and names are compared without
+  case. Without the key, or when the file is missing, unreadable, malformed or lists no repository, nothing is dropped: every
+  repository is queued as before, and a configured list that cannot be used is logged as `unfiltered` with the reason, so a broken
+  list can never lose a replication silently.
+
 ## [0.5.1]
 
 ### Fixed

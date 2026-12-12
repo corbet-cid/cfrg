@@ -3,7 +3,7 @@
 cfrg keeps a project that lives on a Forgejo (or Codeberg) server present on
 GitHub, GitLab and Bitbucket, without running anything on those three.
 
-Status: pre-1.0 (`0.5.1`, see the [changelog](CHANGELOG.md)). Every feature below names the code, test or page that
+Status: pre-1.0 (`0.5.2`, see the [changelog](CHANGELOG.md)). Every feature below names the code, test or page that
 backs it. What is not in the table does not exist.
 
 ## The problem
@@ -52,7 +52,7 @@ documented ([switch](docs/switch.md)) but cfrg is designed around Forgejo.
 | Copy settings, member plan (read or triage only, plan only), default-branch protection check; mirror ownership derived from Forgejo | built | [native mirrors](docs/native-mirrors.md); `cfrg/src/native/settings.rs`, `cfrg/src/copy_access.rs` |
 | `cfrg daily`: one run for a scheduler (drift reconcile, copy settings, wiki, relay sweep, key renewal hook) | built; the key renewal step runs a script you provide | [configuration](docs/configuration.md#daily-run-cfrg-daily); `cfrg-cli/src/daily.rs` tests |
 | Nix flake with the binaries, a container image of the receiver and a NixOS module | built | [deployment](docs/deployment.md); `flake.nix` |
-| Prebuilt release binaries | Linux x86_64 binaries of `cfrg` and `cfrg-serve` with a `SHA256SUMS` file are attached to the `v0.5.1` release, with the Forgejo runner (macOS, FreeBSD) and git-lfs (macOS) cross-built for build clones ([release](docs/release.md)); other platforms | build from the flake or from source |
+| Prebuilt release binaries | Linux x86_64 binaries of `cfrg` and `cfrg-serve` with a `SHA256SUMS` file are attached to the `v0.5.2` release, with the Forgejo runner (macOS, FreeBSD) and git-lfs (macOS) cross-built for build clones ([release](docs/release.md)); other platforms | build from the flake or from source |
 
 What it does not do: it does not run CI or any check executor, it does not
 schedule itself (schedulers dispatch; [`cfrg-serve`](docs/quickstart.md) reacts to
