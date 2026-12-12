@@ -6,6 +6,8 @@ All notable changes are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.3.0]
+
 ### Changed
 - The GitHub write gate stops for nothing but the kill switch, which only a person sets and removes. A pause record per
   organisation (written by the gate on a throttling answer and by the flag probe, removed by a person) is gone: such entries
@@ -18,6 +20,11 @@ All notable changes are recorded here. The format follows
   record ([gate](docs/gate.md)). `docs/gate.md` states how far below GitHub's documented limits the budgets in use are.
 
 ### Added
+- The release carries three third-party programs for build clones, cross-built with Go from pinned upstream versions: the Forgejo
+  runner for macOS and for FreeBSD (`forgejo-runner-v13.1.0-x86_64-apple-darwin`, `forgejo-runner-v13.1.0-x86_64-unknown-freebsd`)
+  and git-lfs for macOS (`git-lfs-v3.8.1-x86_64-apple-darwin`). Upstream publishes the runner for Linux only and Apple's git has no
+  `git lfs`. `.ci/release-cross.sh` builds and checks them; the release workflow runs it before anything is published
+  ([release](docs/release.md)).
 - `cfrg rename`: the deterministic text side of renaming repositories. `map` generates the rename map from a list of repositories;
   `tree` rewrites every reference in checkouts (a dry run unless `--apply`, `--check` for a failing check), with a proven
   `flake.lock` rewrite that touches nothing but `url` strings ([rename](docs/rename.md)).

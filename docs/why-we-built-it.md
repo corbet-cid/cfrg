@@ -43,6 +43,6 @@ What it does not do, so you know before you try: it does not run CI for you, it 
 create GitLab or Bitbucket accounts, and it never deletes a destination repository. It is for projects whose primary is
 Forgejo, not for projects that live on GitHub or GitLab.
 
-cfrg is licensed LGPL-3.0-only with the linking exception, is pre-1.0 (`0.2.0`, see the [changelog](../CHANGELOG.md)), and
+cfrg is licensed LGPL-3.0-only with the linking exception, is pre-1.0 (`0.3.0`, see the [changelog](../CHANGELOG.md)), and
 was built with AI assistance under human review; [CONTRIBUTING](../CONTRIBUTING.md) says how. Questions, bug reports
 and pull requests go through the issue tracker.

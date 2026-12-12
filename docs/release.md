@@ -60,6 +60,24 @@ pkgs.fetchurl { url = "<url>"; hash = "sha256-..."; executable = true; }
 The token needs package write for the owner. Other forges answer `unsupported`
 (`cfrg land --capabilities` prints the declared support).
 
+## Third-party programs in a release (build clones)
+
+The release workflow (`.forgejo/workflows/release.yml`, started by hand with the tag) attaches, besides `cfrg` and `cfrg-serve`, three
+programs that build clones for other systems need and that upstream does not publish for them. `.ci/release-cross.sh` cross-builds each
+one with the Go toolchain from the module at one pinned upstream version (Go module proxy, checked against the Go checksum database), as
+a static x86_64 executable without cgo. The pins are the first lines of the script.
+
+| File | Program | Source (unmodified) | Licence |
+|---|---|---|---|
+| `forgejo-runner-v<version>-x86_64-apple-darwin` | Forgejo runner for macOS | `code.forgejo.org/forgejo/runner/v13` at that tag | GPL-3.0-or-later |
+| `forgejo-runner-v<version>-x86_64-unknown-freebsd` | Forgejo runner for FreeBSD | the same | GPL-3.0-or-later |
+| `git-lfs-v<version>-x86_64-apple-darwin` | git-lfs for macOS (Apple's git has no `git lfs`) | `github.com/git-lfs/git-lfs/v3` at that tag | MIT |
+
+The version in these names is the upstream version, not cfrg's. The script checks every file before the release object exists: the
+kind of executable (Mach-O, FreeBSD ELF), that it carries its version, and that no build path is left in it. The runner's version must
+equal the one the dispatcher registers with. To ship another upstream version, change the pin, bump cfrg's own version and release; a
+consumer pins the release tag, the file name and the hash from `SHA256SUMS`.
+
 ## Automatic publication
 
 * The repository declares a `release` job in `.ci/ccid.toml` whose check runs
